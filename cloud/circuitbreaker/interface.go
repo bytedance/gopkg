@@ -24,6 +24,9 @@ type Panel interface {
 	Timeout(key string)
 	TimeoutWithTrip(key string, f TripFunc)
 	IsAllowed(key string) bool
+	// State returns the current State of the breaker for key, creating it
+	// with the panel's default options if it does not exist yet.
+	State(key string) State
 	RemoveBreaker(key string)
 	DumpBreakers() map[string]Breaker
 	// Close should be called if Panel is not used anymore. Or may lead to resource leak.
