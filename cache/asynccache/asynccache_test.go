@@ -449,3 +449,32 @@ func TestDeleteHandlerReceivesCachedValue(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseRestartSharedTicker(t *testing.T) {
+	opt := Options{
+		RefreshDuration: 17 * time.Hour,
+		EnableExpire:    true,
+		ExpireDuration:  19 * time.Hour,
+	}
+	first := NewAsyncCache(opt)
+	peer := NewAsyncCache(opt)
+	rt, _ := refreshTickerMap.Load(opt.RefreshDuration)
+	et, _ := expireTickerMap.Load(opt.ExpireDuration)
+	refresh, expire := rt.(*sharedTicker), et.(*sharedTicker)
+	refreshStop, expireStop := refresh.stopChan, expire.stopChan
+
+	first.Close()
+	if refresh.stopChan != refreshStop || expire.stopChan != expireStop {
+		t.Fatal("closing one cache stopped a ticker still in use")
+	}
+	peer.Close()
+
+	next := NewAsyncCache(opt)
+	defer next.Close()
+	if refresh.stopChan == refreshStop || expire.stopChan == expireStop {
+		t.Fatal("a replacement worker can consume the previous worker's stop signal")
+	}
+	// Repeated closes must not leave a pending stop for the next worker.
+	next.Close()
+	next.Close()
+}
