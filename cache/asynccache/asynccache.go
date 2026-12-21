@@ -86,10 +86,13 @@ const (
 
 type sharedTicker struct {
 	sync.Mutex
-	started  bool
-	stopChan chan bool
-	ticker   *time.Ticker
-	caches   map[*asyncCache]struct{}
+	started bool
+	// stop is the current worker's own channel, nil while stopped. Each
+	// worker gets a fresh one, so a stop signal sent for a previous worker
+	// can never be consumed by a replacement worker reusing this ticker.
+	stop   chan bool
+	ticker *time.Ticker
+	caches map[*asyncCache]struct{}
 }
 
 var (
@@ -132,27 +135,29 @@ func NewAsyncCache(opt Options) AsyncCache {
 			panic("asynccache: invalid ExpireDuration")
 		}
 		ti, _ := expireTickerMap.LoadOrStore(c.opt.ExpireDuration,
-			&sharedTicker{caches: make(map[*asyncCache]struct{}), stopChan: make(chan bool, 1)})
+			&sharedTicker{caches: make(map[*asyncCache]struct{})})
 		et := ti.(*sharedTicker)
 		et.Lock()
 		et.caches[c] = struct{}{}
 		if !et.started {
 			et.started = true
 			et.ticker = time.NewTicker(c.opt.ExpireDuration)
-			go et.tick(et.ticker, expireTicker)
+			et.stop = make(chan bool, 1)
+			go et.tick(et.ticker, expireTicker, et.stop)
 		}
 		et.Unlock()
 	}
 
 	ti, _ := refreshTickerMap.LoadOrStore(c.opt.RefreshDuration,
-		&sharedTicker{caches: make(map[*asyncCache]struct{}), stopChan: make(chan bool, 1)})
+		&sharedTicker{caches: make(map[*asyncCache]struct{})})
 	rt := ti.(*sharedTicker)
 	rt.Lock()
 	rt.caches[c] = struct{}{}
 	if !rt.started {
 		rt.started = true
 		rt.ticker = time.NewTicker(c.opt.RefreshDuration)
-		go rt.tick(rt.ticker, refreshTicker)
+		rt.stop = make(chan bool, 1)
+		go rt.tick(rt.ticker, refreshTicker, rt.stop)
 	}
 	rt.Unlock()
 	return c
@@ -254,12 +259,24 @@ func (c *asyncCache) Close() {
 	// close refresh ticker
 	ti, _ := refreshTickerMap.Load(c.opt.RefreshDuration)
 	rt := ti.(*sharedTicker)
+	stopTicker := func(t *sharedTicker) {
+		if len(t.caches) == 0 && t.started {
+			t.started = false
+			stop := t.stop
+			t.stop = nil
+			t.ticker = nil
+			if stop != nil {
+				select {
+				case stop <- true:
+				default:
+				}
+			}
+		}
+	}
+
 	rt.Lock()
 	delete(rt.caches, c)
-	if len(rt.caches) == 0 {
-		rt.stopChan <- true
-		rt.started = false
-	}
+	stopTicker(rt)
 	rt.Unlock()
 
 	if c.opt.EnableExpire {
@@ -268,23 +285,26 @@ func (c *asyncCache) Close() {
 		et := ti.(*sharedTicker)
 		et.Lock()
 		delete(et.caches, c)
-		if len(et.caches) == 0 {
-			et.stopChan <- true
-			et.started = false
-		}
+		stopTicker(et)
 		et.Unlock()
 	}
 }
 
 // tick .
 // pass ticker but not use t.ticker directly is to ignore race.
-func (t *sharedTicker) tick(ticker *time.Ticker, tt tickerType) {
+// stop is this worker's own channel: only Close of the last cache on this
+// ticker sends on it, and only this worker listens on it.
+func (t *sharedTicker) tick(ticker *time.Ticker, tt tickerType, stop chan bool) {
 	var wg sync.WaitGroup
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			t.Lock()
+			if t.stop != stop {
+				t.Unlock()
+				return
+			}
 			for c := range t.caches {
 				wg.Add(1)
 				go func(c *asyncCache) {
@@ -298,10 +318,8 @@ func (t *sharedTicker) tick(ticker *time.Ticker, tt tickerType) {
 			}
 			wg.Wait()
 			t.Unlock()
-		case stop := <-t.stopChan:
-			if stop {
-				return
-			}
+		case <-stop:
+			return
 		}
 	}
 }

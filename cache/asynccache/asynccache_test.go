@@ -16,6 +16,7 @@ package asynccache
 
 import (
 	"errors"
+	"sync/atomic"
 	"fmt"
 	"testing"
 	"time"
@@ -448,4 +449,30 @@ func TestDeleteHandlerReceivesCachedValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCloseThenReplacementRefreshes(t *testing.T) {
+	var calls atomic.Int32
+	op := Options{
+		RefreshDuration: 20 * time.Millisecond,
+		Fetcher: func(key string) (interface{}, error) {
+			return int(calls.Add(1)), nil
+		},
+	}
+	c := NewAsyncCache(op)
+	assert.Equal(t, c.GetOrSet("key", 0).(int), 1)
+	c.Close()
+	// A repeated Close must not block on a full stop channel.
+	c.Close()
+
+	// A replacement with the same duration must get a live worker, not
+	// consume the previous worker's stop signal.
+	replacement := NewAsyncCache(op)
+	defer replacement.Close()
+	assert.Equal(t, replacement.GetOrSet("key", 0).(int), 2)
+	deadline := time.Now().Add(time.Second)
+	for calls.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	assert.True(t, calls.Load() >= 3)
 }
