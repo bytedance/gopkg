@@ -350,3 +350,30 @@ func BenchmarkPanelOpenParallel2Cores_IsAllowed(b *testing.B) {
 		}
 	})
 }
+
+func TestPanelState(t *testing.T) {
+	op := Options{
+		CoolingTimeout: time.Millisecond * 10,
+		ShouldTrip:     ConsecutiveTripFunc(2),
+	}
+	p, err := NewPanel(nil, op)
+	if err != nil {
+		t.Fatalf("NewPanel: %v", err)
+	}
+	defer p.Close()
+
+	// A fresh key is Closed, and asking for its state creates the breaker.
+	if got := p.State("fresh"); got != Closed {
+		t.Fatalf("State(fresh) = %v, want Closed", got)
+	}
+	if p.IsAllowed("fresh") == false {
+		t.Fatal("fresh breaker should be allowed")
+	}
+
+	// Trip it and the state follows.
+	p.Fail("fresh")
+	p.Fail("fresh")
+	if got := p.State("fresh"); got != Open {
+		t.Fatalf("State(fresh) after failures = %v, want Open", got)
+	}
+}

@@ -152,6 +152,11 @@ func (p *panel) IsAllowed(key string) bool {
 	return p.getBreaker(key).IsAllowed()
 }
 
+// State returns the current State of the breaker for key.
+func (p *panel) State(key string) State {
+	return p.getBreaker(key).State()
+}
+
 // GetMetricer ...
 func (p *panel) GetMetricer(key string) Metricer {
 	return p.getBreaker(key).Metricer()
