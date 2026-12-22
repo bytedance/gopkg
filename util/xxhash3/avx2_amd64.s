@@ -359,4 +359,5 @@ accumLastStripe:
 return:
 	VMOVDQU Y1, (AX)
 	VMOVDQU Y2, 32(AX)
+	VZEROUPPER
 	RET

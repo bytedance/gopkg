@@ -199,6 +199,7 @@ func AVX2() {
 	{
 		VMOVDQU(a[0], acc.Offset(0x00))
 		VMOVDQU(a[1], acc.Offset(0x20))
+		VZEROUPPER()
 		RET()
 	}
 
