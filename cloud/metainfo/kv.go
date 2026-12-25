@@ -16,6 +16,7 @@ package metainfo
 
 import (
 	"context"
+	"unsafe"
 )
 
 type ctxKeyType struct{}
@@ -58,6 +59,24 @@ type node struct {
 	persistent []kv
 	transient  []kv
 	stale      []kv
+
+	// cache is the request-scoped forward snapshot cache (*nodeCache).
+	// The node is shared by every RPC of one HTTP request; SnapshotForward
+	// builds the snapshot once and reuses it. A new node (any metainfo
+	// change) starts with a nil cache, so stale snapshots cannot survive a
+	// metainfo update.
+	cache unsafe.Pointer
+}
+
+// clone returns a new node with the same slices and an empty snapshot cache.
+// The node is copy-on-write; copying the atomic cache pointer directly would
+// both trip copylocks and leak a snapshot from the previous metainfo state.
+func (n *node) clone() *node {
+	return &node{
+		persistent: n.persistent,
+		transient:  n.transient,
+		stale:      n.stale,
+	}
 }
 
 func (n *node) size() int {
@@ -88,19 +107,19 @@ func (n *node) addTransient(k, v string) *node {
 		if n.transient[idx].val == v {
 			return n
 		}
-		r := *n
+		r := n.clone()
 		r.transient = make([]kv, len(n.transient))
 		copy(r.transient, n.transient)
 		r.transient[idx].val = v
-		return &r
+		return r
 	}
 
-	r := *n
+	r := n.clone()
 	r.transient = appendEx(r.transient, kv{
 		key: k,
 		val: v,
 	})
-	return &r
+	return r
 }
 
 func (n *node) addPersistent(k, v string) *node {
@@ -108,18 +127,18 @@ func (n *node) addPersistent(k, v string) *node {
 		if n.persistent[idx].val == v {
 			return n
 		}
-		r := *n
+		r := n.clone()
 		r.persistent = make([]kv, len(n.persistent))
 		copy(r.persistent, n.persistent)
 		r.persistent[idx].val = v
-		return &r
+		return r
 	}
-	r := *n
+	r := n.clone()
 	r.persistent = appendEx(r.persistent, kv{
 		key: k,
 		val: v,
 	})
-	return &r
+	return r
 }
 
 func (n *node) delTransient(k string) (r *node) {

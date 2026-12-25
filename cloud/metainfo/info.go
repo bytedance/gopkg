@@ -266,8 +266,7 @@ func WithPersistentValues(ctx context.Context, kvs ...string) context.Context {
 
 	var n *node
 	if m := getNode(ctx); m != nil {
-		nn := *m
-		n = &nn
+		n = m.clone()
 		n.persistent = make([]kv, len(m.persistent), len(m.persistent)+kvLen)
 		copy(n.persistent, m.persistent)
 	} else {
@@ -314,8 +313,7 @@ func WithValues(ctx context.Context, kvs ...string) context.Context {
 
 	var n *node
 	if m := getNode(ctx); m != nil {
-		nn := *m
-		n = &nn
+		n = m.clone()
 		n.transient = make([]kv, len(m.transient), len(m.transient)+kvLen)
 		copy(n.transient, m.transient)
 	} else {
