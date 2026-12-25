@@ -1,0 +1,92 @@
+// Copyright 2026 ByteDance Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package metainfo
+
+import "context"
+
+// RangeForward calls f for each metainfo kv that is forwarded to the next
+// service, with the same keys and order as SaveMetaInfoToMap: transient values
+// under PrefixTransient, then persistent values under PrefixPersistent.
+// Transient-upstream values are dropped, matching TransferForward. It lets the
+// caller build the transport header batch without an intermediate map.
+func RangeForward(ctx context.Context, f func(k, v string) bool) {
+	if ctx == nil || f == nil {
+		return
+	}
+	n := getNode(ctx)
+	if n == nil {
+		return
+	}
+	for _, kv := range n.transient {
+		if !f(PrefixTransient+kv.key, kv.val) {
+			return
+		}
+	}
+	for _, kv := range n.persistent {
+		if !f(PrefixPersistent+kv.key, kv.val) {
+			return
+		}
+	}
+}
+
+// TransferForwardWithString sets a framework value at the same boundary that
+// publishes the forwarded metadata. Incoming contexts keep their original node.
+func TransferForwardWithString(ctx context.Context, key, value string) context.Context {
+	n := getNode(ctx)
+	if n == nil || (len(n.transient) == 0 && len(n.stale) == 0) {
+		return context.WithValue(ctx, key, value)
+	}
+	return &forwardStringContext{
+		Context: ctx,
+		key:     key,
+		value:   value,
+		forward: node{persistent: n.persistent, stale: n.transient},
+	}
+}
+
+type forwardStringContext struct {
+	context.Context
+	key     string
+	value   interface{}
+	forward node
+}
+
+func (c *forwardStringContext) Value(key interface{}) interface{} {
+	if key == ctxKey {
+		return &c.forward
+	}
+	if k, ok := key.(string); ok && k == c.key {
+		return c.value
+	}
+	return c.Context.Value(key)
+}
+
+// IsMetaInfoContextKey reports whether key is the context key used by
+// withNode. Aggregate request contexts use it to resolve the cached node
+// without walking the parent chain on every GetValue.
+func IsMetaInfoContextKey(key any) bool {
+	_, ok := key.(ctxKeyType)
+	return ok
+}
+
+// NodeValue exposes the request-scoped metainfo node to the aggregate request
+// context. The node type stays private: the value is only handed back through
+// getNode, which type-asserts it.
+func NodeValue(ctx context.Context) any {
+	if n := getNode(ctx); n != nil {
+		return n
+	}
+	return nil
+}
