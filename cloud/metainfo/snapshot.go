@@ -2,6 +2,7 @@ package metainfo
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -11,39 +12,31 @@ import (
 // by every RPC of an HTTP request; the snapshot and the unmodified forward
 // JSON are built once and reused.
 type nodeCache struct {
-	snap unsafe.Pointer // *ForwardMetaSnapshot
+	snap    unsafe.Pointer // *ForwardMetaSnapshot (points to &snapVal)
+	snapVal ForwardMetaSnapshot
 
 	mu       sync.Mutex
 	mapCache map[string]string
+	mapSet   uint32
 
 	jsonStr string
 	jsonErr error
-	jsonSet bool
+	jsonSet uint32
 
 	anyCache any
-	anySet   bool
+	anySet   uint32
 }
 
 func (n *node) loadCache() *nodeCache {
 	return (*nodeCache)(atomic.LoadPointer(&n.cache))
 }
 
-func (n *node) getOrInitCache() *nodeCache {
-	if c := n.loadCache(); c != nil {
-		return c
-	}
-	c := &nodeCache{}
-	if atomic.CompareAndSwapPointer(&n.cache, nil, unsafe.Pointer(c)) {
-		return c
-	}
-	return n.loadCache()
-}
-
 func (c *nodeCache) loadSnap() *ForwardMetaSnapshot {
 	return (*ForwardMetaSnapshot)(atomic.LoadPointer(&c.snap))
 }
 
-func (c *nodeCache) casSnap(snap *ForwardMetaSnapshot) *ForwardMetaSnapshot {
+func (c *nodeCache) casSnap(entries []Entry, source *node) *ForwardMetaSnapshot {
+	snap := &ForwardMetaSnapshot{source: source, entries: entries}
 	if atomic.CompareAndSwapPointer(&c.snap, nil, unsafe.Pointer(snap)) {
 		return snap
 	}
@@ -76,30 +69,96 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 			return ctx, snap
 		}
 	}
-	fwd := n.transferForward()
-	entries := make([]Entry, 0, len(fwd.stale)+len(fwd.transient)+len(fwd.persistent))
-	seen := make(map[string]int, cap(entries))
-	add := func(k, v string, cat uint8) {
-		if idx, ok := seen[k]; ok {
-			entries[idx] = Entry{Key: k, Value: v, Category: cat}
-			return
+	// transferForward maps n.transient -> stale, clears transient, keeps persistent.
+	total := len(n.transient) + len(n.persistent)
+	var entries []Entry
+	if total > 0 {
+		entries = make([]Entry, 0, total)
+		var keyBytes int
+		if total <= 128 {
+			var ht [256]uint8
+			const mask = 255
+			add := func(rawKey, v string, cat uint8, pfxLen int) {
+				slot := (uint32(pairHash(rawKey)) ^ uint32(cat)*0x9e3779b1) & mask
+				for ht[slot] != 0 {
+					idx := int(ht[slot]) - 1
+					if entries[idx].Category == cat && entries[idx].Key == rawKey {
+						entries[idx].Value = v
+						return
+					}
+					slot = (slot + 1) & mask
+				}
+				ht[slot] = uint8(len(entries) + 1)
+				entries = append(entries, Entry{Key: rawKey, Value: v, Category: cat})
+				keyBytes += pfxLen + len(rawKey)
+			}
+			for _, kv := range n.transient {
+				add(kv.key, kv.val, CategoryTransient, len(PrefixTransient))
+			}
+			for _, kv := range n.persistent {
+				add(kv.key, kv.val, CategoryPersistent, len(PrefixPersistent))
+			}
+		} else {
+			type rawKeyCat struct {
+				cat uint8
+				key string
+			}
+			seen := make(map[rawKeyCat]int, total)
+			add := func(rawKey, v string, cat uint8, pfxLen int) {
+				mapKey := rawKeyCat{cat: cat, key: rawKey}
+				if idx, ok := seen[mapKey]; ok {
+					entries[idx].Value = v
+					return
+				}
+				seen[mapKey] = len(entries)
+				entries = append(entries, Entry{Key: rawKey, Value: v, Category: cat})
+				keyBytes += pfxLen + len(rawKey)
+			}
+			for _, kv := range n.transient {
+				add(kv.key, kv.val, CategoryTransient, len(PrefixTransient))
+			}
+			for _, kv := range n.persistent {
+				add(kv.key, kv.val, CategoryPersistent, len(PrefixPersistent))
+			}
 		}
-		seen[k] = len(entries)
-		entries = append(entries, Entry{Key: k, Value: v, Category: cat})
+		var sb strings.Builder
+		sb.Grow(keyBytes)
+		for i := range entries {
+			if entries[i].Category == CategoryTransient {
+				sb.WriteString(PrefixTransient)
+			} else {
+				sb.WriteString(PrefixPersistent)
+			}
+			sb.WriteString(entries[i].Key)
+		}
+		all := sb.String()
+		off := 0
+		for i := range entries {
+			plen := len(entries[i].Key)
+			if entries[i].Category == CategoryTransient {
+				plen += len(PrefixTransient)
+			} else {
+				plen += len(PrefixPersistent)
+			}
+			entries[i].Key = all[off : off+plen]
+			off += plen
+		}
 	}
-	for _, kv := range fwd.stale {
-		add(PrefixTransient+kv.key, kv.val, CategoryTransient)
+	if c := n.loadCache(); c != nil {
+		if snap := c.loadSnap(); snap != nil {
+			return ctx, snap
+		}
 	}
-	for _, kv := range fwd.transient {
-		add(PrefixTransient+kv.key, kv.val, CategoryTransient)
+	c := &nodeCache{snapVal: ForwardMetaSnapshot{source: n, entries: entries}}
+	c.snap = unsafe.Pointer(&c.snapVal)
+	if atomic.CompareAndSwapPointer(&n.cache, nil, unsafe.Pointer(c)) {
+		return ctx, &c.snapVal
 	}
-	for _, kv := range fwd.persistent {
-		add(PrefixPersistent+kv.key, kv.val, CategoryPersistent)
+	existing := n.loadCache()
+	if snap := existing.loadSnap(); snap != nil {
+		return ctx, snap
 	}
-	snap := &ForwardMetaSnapshot{source: n, entries: entries}
-	c := n.getOrInitCache()
-	snap = c.casSnap(snap)
-	return ctx, snap
+	return ctx, existing.casSnap(entries, n)
 }
 
 // Entries returns the prefixed, deduped forward entries. The slice is owned by
@@ -132,6 +191,20 @@ func (s *ForwardMetaSnapshot) Map() map[string]string {
 	return m
 }
 
+func (c *nodeCache) getOrInitMapLocked(s *ForwardMetaSnapshot) map[string]string {
+	if atomic.LoadUint32(&c.mapSet) == 0 {
+		if len(s.entries) > 0 {
+			m := make(map[string]string, len(s.entries))
+			for _, e := range s.entries {
+				m[e.Key] = e.Value
+			}
+			c.mapCache = m
+		}
+		atomic.StoreUint32(&c.mapSet, 1)
+	}
+	return c.mapCache
+}
+
 // CachedMap returns the read-only prefixed map of the request-scoped node.
 // Callers must not modify the returned map.
 func (s *ForwardMetaSnapshot) CachedMap() map[string]string {
@@ -145,15 +218,11 @@ func (s *ForwardMetaSnapshot) CachedMap() map[string]string {
 	if c == nil {
 		return s.Map()
 	}
-	c.mu.Lock()
-	if c.mapCache == nil && len(s.entries) > 0 {
-		m := make(map[string]string, len(s.entries))
-		for _, e := range s.entries {
-			m[e.Key] = e.Value
-		}
-		c.mapCache = m
+	if atomic.LoadUint32(&c.mapSet) != 0 {
+		return c.mapCache
 	}
-	m := c.mapCache
+	c.mu.Lock()
+	m := c.getOrInitMapLocked(s)
 	c.mu.Unlock()
 	return m
 }
@@ -192,20 +261,20 @@ func (s *ForwardMetaSnapshot) cachedJSON(uem map[string]string, build func(map[s
 	if c == nil {
 		return build(s.Map())
 	}
+	if atomic.LoadUint32(&c.jsonSet) != 0 {
+		return c.jsonStr, c.jsonErr
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.jsonSet {
+	if atomic.LoadUint32(&c.jsonSet) == 0 {
 		var m map[string]string
 		if readOnly {
-			if c.mapCache == nil {
-				c.mapCache = s.Map()
-			}
-			m = c.mapCache
+			m = c.getOrInitMapLocked(s)
 		} else {
 			m = s.Map()
 		}
 		c.jsonStr, c.jsonErr = build(m)
-		c.jsonSet = true
+		atomic.StoreUint32(&c.jsonSet, 1)
 	}
 	return c.jsonStr, c.jsonErr
 }
@@ -221,11 +290,14 @@ func (s *ForwardMetaSnapshot) CachedAny(build func() any) any {
 	if c == nil {
 		return build()
 	}
+	if atomic.LoadUint32(&c.anySet) != 0 {
+		return c.anyCache
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.anySet {
+	if atomic.LoadUint32(&c.anySet) == 0 {
 		c.anyCache = build()
-		c.anySet = true
+		atomic.StoreUint32(&c.anySet, 1)
 	}
 	return c.anyCache
 }

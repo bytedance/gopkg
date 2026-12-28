@@ -302,3 +302,40 @@ func TestBreakerConcurrent(t *testing.T) {
 	}
 	w.Wait()
 }
+
+func TestBreakerConcurrentTransitionsAndOutcomes(t *testing.T) {
+	opt := Options{
+		CoolingTimeout:    5 * time.Millisecond,
+		DetectTimeout:     time.Millisecond,
+		HalfOpenSuccesses: 3,
+		ShouldTrip:        RateTripFunc(0.5, 4),
+	}
+	b, err := newBreaker(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 400; i++ {
+				_ = b.IsAllowed()
+				switch (g + i) % 5 {
+				case 0, 1:
+					b.Succeed()
+				case 2:
+					b.Fail()
+				case 3:
+					b.Timeout()
+				default:
+					if i%40 == 0 {
+						b.Reset()
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

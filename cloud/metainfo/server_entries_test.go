@@ -177,7 +177,7 @@ func BenchmarkServerEntryContext(b *testing.B) {
 
 func TestPrepareServerMetaBoxBuckets(t *testing.T) {
 	parent := context.Background()
-	for _, total := range []int{1, 7, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47, 48, 55, 56, 63, 64, 75, 76, 87, 88, 99, 100, 128} {
+	for _, total := range []int{1, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65, 76, 77, 88, 89, 100, 101, 128} {
 		np := total / 3
 		nt := total / 3
 		ns := total - np - nt
@@ -221,7 +221,7 @@ func TestPrepareServerMetaBoxBuckets(t *testing.T) {
 			t.Fatalf("total=%d backward value = %q, %v", total, v, ok)
 		}
 		wantAllocs := float64(1)
-		if total > 99 {
+		if total > 100 {
 			wantAllocs = 2
 		}
 		gotAllocs := testing.AllocsPerRun(20, func() {
@@ -246,17 +246,17 @@ func TestPrepareServerMetaBoxSizeClasses(t *testing.T) {
 		size      uintptr
 		sizeClass uintptr
 	}{
-		{"box7", unsafe.Sizeof(serverEntryBox7{}), 512},
-		{"box15", unsafe.Sizeof(serverEntryBox15{}), 768},
-		{"box23", unsafe.Sizeof(serverEntryBox23{}), 1024},
-		{"box31", unsafe.Sizeof(serverEntryBox31{}), 1280},
-		{"box39", unsafe.Sizeof(serverEntryBox39{}), 1536},
-		{"box47", unsafe.Sizeof(serverEntryBox47{}), 1792},
-		{"box55", unsafe.Sizeof(serverEntryBox55{}), 2048},
-		{"box63", unsafe.Sizeof(serverEntryBox63{}), 2304},
-		{"box75", unsafe.Sizeof(serverEntryBox75{}), 2688},
-		{"box87", unsafe.Sizeof(serverEntryBox87{}), 3072},
-		{"box99", unsafe.Sizeof(serverEntryBox99{}), 3456},
+		{"box8", unsafe.Sizeof(serverEntryBox8{}), 512},
+		{"box16", unsafe.Sizeof(serverEntryBox16{}), 768},
+		{"box24", unsafe.Sizeof(serverEntryBox24{}), 1024},
+		{"box32", unsafe.Sizeof(serverEntryBox32{}), 1280},
+		{"box40", unsafe.Sizeof(serverEntryBox40{}), 1536},
+		{"box48", unsafe.Sizeof(serverEntryBox48{}), 1792},
+		{"box56", unsafe.Sizeof(serverEntryBox56{}), 2048},
+		{"box64", unsafe.Sizeof(serverEntryBox64{}), 2304},
+		{"box76", unsafe.Sizeof(serverEntryBox76{}), 2688},
+		{"box88", unsafe.Sizeof(serverEntryBox88{}), 3072},
+		{"box100", unsafe.Sizeof(serverEntryBox100{}), 3456},
 	}
 	for _, tc := range cases {
 		if tc.size > tc.sizeClass {

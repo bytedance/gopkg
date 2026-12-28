@@ -25,7 +25,7 @@ const backwardInlineSlots = 4
 // WithBackwardValuesToSendInline, serverEntryContext, and backwardAttempt),
 // keeping up to four entries inline before overflowing to kvs.
 type bwInlineCtxValue struct {
-	sync.RWMutex
+	sync.Mutex
 	kvs map[string]string
 	n   int
 	ks  [backwardInlineSlots]string
@@ -93,9 +93,9 @@ func (p *bwCtxValue) snapshotLocked() (n int, ks [backwardInlineSlots]string, vs
 }
 
 func (p *bwInlineCtxValue) lock()    { p.Lock() }
-func (p *bwInlineCtxValue) rlock()   { p.RLock() }
+func (p *bwInlineCtxValue) rlock()   { p.Lock() }
 func (p *bwInlineCtxValue) unlock()  { p.Unlock() }
-func (p *bwInlineCtxValue) runlock() { p.RUnlock() }
+func (p *bwInlineCtxValue) runlock() { p.Unlock() }
 
 func (p *bwInlineCtxValue) snapshotLocked() (n int, ks [backwardInlineSlots]string, vs [backwardInlineSlots]string, kvs map[string]string) {
 	n, ks, vs = p.n, p.ks, p.vs
@@ -109,21 +109,21 @@ func (p *bwInlineCtxValue) snapshotLocked() (n int, ks [backwardInlineSlots]stri
 }
 
 func (p *bwInlineCtxValue) get(k string) (v string, ok bool) {
-	p.RLock()
+	p.Lock()
 	for i := 0; i < p.n; i++ {
 		if p.ks[i] == k {
 			v, ok = p.vs[i], true
-			p.RUnlock()
+			p.Unlock()
 			return
 		}
 	}
 	v, ok = p.kvs[k]
-	p.RUnlock()
+	p.Unlock()
 	return
 }
 
 func (p *bwInlineCtxValue) getAll() (m map[string]string) {
-	p.RLock()
+	p.Lock()
 	cnt := p.n + len(p.kvs)
 	if cnt > 0 {
 		m = make(map[string]string, cnt)
@@ -134,7 +134,7 @@ func (p *bwInlineCtxValue) getAll() (m map[string]string) {
 			m[k] = v
 		}
 	}
-	p.RUnlock()
+	p.Unlock()
 	return
 }
 
@@ -174,13 +174,13 @@ func (p *bwInlineCtxValue) reserveMapLocked(extra int) {
 	if spill <= 0 {
 		return
 	}
+	if spill <= 6 {
+		p.kvs = make(map[string]string)
+		return
+	}
 	// Leave headroom for 1-2 follow-up SetBackwardValue calls (e.g. RemoteAddr)
 	// right after SetBackwardValues so the map does not immediately rehash.
-	capHint := spill + 2
-	if capHint < 8 {
-		capHint = 8
-	}
-	p.kvs = make(map[string]string, capHint)
+	p.kvs = make(map[string]string, spill+2)
 }
 
 func (p *bwInlineCtxValue) setMany(kvs []string) {
@@ -202,15 +202,15 @@ func (p *bwInlineCtxValue) setMap(kvs map[string]string) {
 }
 
 func (p *bwInlineCtxValue) lenValues() int {
-	p.RLock()
+	p.Lock()
 	n := p.n + len(p.kvs)
-	p.RUnlock()
+	p.Unlock()
 	return n
 }
 
 func (p *bwInlineCtxValue) rangeValues(fn func(k, v string) bool) {
-	p.RLock()
-	defer p.RUnlock()
+	p.Lock()
+	defer p.Unlock()
 	for i := 0; i < p.n; i++ {
 		if !fn(p.ks[i], p.vs[i]) {
 			return

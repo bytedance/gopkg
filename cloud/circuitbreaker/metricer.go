@@ -107,8 +107,12 @@ func (w *window) Succeed() {
 	rwx := w.rw.RLocker()
 	rwx.Lock()
 	b := w.getBucket()
-	atomic.StoreInt64(&w.errStart, 0)
-	atomic.StoreInt64(&w.conseErr, 0)
+	if atomic.LoadInt64(&w.errStart) != 0 {
+		atomic.StoreInt64(&w.errStart, 0)
+	}
+	if atomic.LoadInt64(&w.conseErr) != 0 {
+		atomic.StoreInt64(&w.conseErr, 0)
+	}
 	atomic.AddInt64(&w.allSuccess, 1)
 	rwx.Unlock()
 	b.Succeed()
@@ -123,8 +127,8 @@ func (w *window) Fail() {
 	if atomic.LoadInt64(&w.errStart) == 0 {
 		atomic.StoreInt64(&w.errStart, time.Now().UnixNano())
 	}
-	w.rw.Unlock()
 	b.Fail()
+	w.rw.Unlock()
 }
 
 // Timeout records a timeout in the current perPBucket
@@ -136,8 +140,8 @@ func (w *window) Timeout() {
 	if atomic.LoadInt64(&w.errStart) == 0 {
 		atomic.StoreInt64(&w.errStart, time.Now().UnixNano())
 	}
-	w.rw.Unlock()
 	b.Timeout()
+	w.rw.Unlock()
 }
 
 func (w *window) Counts() (successes, failures, timeouts int64) {

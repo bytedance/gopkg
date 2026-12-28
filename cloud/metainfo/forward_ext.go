@@ -14,7 +14,50 @@
 
 package metainfo
 
-import "context"
+import (
+	"context"
+	"sync/atomic"
+	"unsafe"
+)
+
+type boxedString struct {
+	s string
+	v any
+}
+
+var (
+	emptyBoxedString  any = ""
+	boxedStringTable  [256]unsafe.Pointer
+)
+
+// boxString caches low-cardinality short strings (<= 128B) in a bounded
+// write-once table so TransferForwardWithString avoids repeated convTstring
+// allocations. Strings are cloned before insertion so a slice into a large wire
+// buffer or slab can never be pinned.
+func boxString(s string) any {
+	if len(s) == 0 {
+		return emptyBoxedString
+	}
+	if len(s) > 128 {
+		return s
+	}
+	idx := uint32(pairHash(s)) & uint32(len(boxedStringTable)-1)
+	if p := (*boxedString)(atomic.LoadPointer(&boxedStringTable[idx])); p != nil {
+		if p.s == s {
+			return p.v
+		}
+		return s
+	}
+	cloned := string([]byte(s))
+	entry := &boxedString{s: cloned, v: cloned}
+	if atomic.CompareAndSwapPointer(&boxedStringTable[idx], nil, unsafe.Pointer(entry)) {
+		return entry.v
+	}
+	if p := (*boxedString)(atomic.LoadPointer(&boxedStringTable[idx])); p != nil && p.s == s {
+		return p.v
+	}
+	return s
+}
 
 // RangeForward calls f for each metainfo kv that is forwarded to the next
 // service, with the same keys and order as SaveMetaInfoToMap: transient values
@@ -46,12 +89,12 @@ func RangeForward(ctx context.Context, f func(k, v string) bool) {
 func TransferForwardWithString(ctx context.Context, key, value string) context.Context {
 	n := getNode(ctx)
 	if n == nil || (len(n.transient) == 0 && len(n.stale) == 0) {
-		return context.WithValue(ctx, key, value)
+		return context.WithValue(ctx, boxString(key), boxString(value))
 	}
 	return &forwardStringContext{
 		Context: ctx,
 		key:     key,
-		value:   value,
+		value:   boxString(value),
 		forward: node{persistent: n.persistent, stale: n.transient},
 	}
 }
