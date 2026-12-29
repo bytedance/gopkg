@@ -100,11 +100,13 @@ func Intn(n int) int {
 	return int(Int63n(int64(n)))
 }
 
+// Float64 returns a pseudo-random float64 in the half-open interval [0.0, 1.0).
 func Float64() float64 {
 	// EQ
 	return float64(Int63n(1<<53)) / (1 << 53)
 }
 
+// Float32 returns a pseudo-random float32 in the half-open interval [0.0, 1.0).
 func Float32() float32 {
 	// EQ
 	return float32(Int31n(1<<24)) / (1 << 24)
