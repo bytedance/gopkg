@@ -87,9 +87,16 @@ func RangeForward(ctx context.Context, f func(k, v string) bool) {
 // TransferForwardWithString sets a framework value at the same boundary that
 // publishes the forwarded metadata. Incoming contexts keep their original node.
 func TransferForwardWithString(ctx context.Context, key, value string) context.Context {
+	if ctx == nil {
+		panic("cannot create context from nil parent")
+	}
 	n := getNode(ctx)
 	if n == nil || (len(n.transient) == 0 && len(n.stale) == 0) {
-		return context.WithValue(ctx, boxString(key), boxString(value))
+		return &stringValueContext{
+			Context: ctx,
+			key:     key,
+			value:   boxString(value),
+		}
 	}
 	return &forwardStringContext{
 		Context: ctx,
@@ -97,6 +104,19 @@ func TransferForwardWithString(ctx context.Context, key, value string) context.C
 		value:   boxString(value),
 		forward: node{persistent: n.persistent, stale: n.transient},
 	}
+}
+
+type stringValueContext struct {
+	context.Context
+	key   string
+	value interface{}
+}
+
+func (c *stringValueContext) Value(key interface{}) interface{} {
+	if k, ok := key.(string); ok && k == c.key {
+		return c.value
+	}
+	return c.Context.Value(key)
 }
 
 type forwardStringContext struct {
@@ -132,4 +152,42 @@ func NodeValue(ctx context.Context) any {
 		return n
 	}
 	return nil
+}
+
+// IsBackwardSendContextKey reports whether key is the context key used for
+// the server's send-side backward metadata store.
+func IsBackwardSendContextKey(key any) bool {
+	return key == bwCtxKeySend
+}
+
+// BackwardSendValue exposes the send-side backward metadata store to the
+// aggregate request context without exposing private store types.
+func BackwardSendValue(ctx context.Context) any {
+	if ctx == nil {
+		return nil
+	}
+	if v := ctx.Value(bwCtxKeySend); v != nil {
+		return v
+	}
+	return nil
+}
+
+// UnwrapFrameworkContext strips one metainfo server/forward context layer
+// whose values are already snapshotted by an aggregate request context.
+// forwardStringContext and stringValueContext are unwrapped only when their
+// attached string key equals expectedForwardKey.
+func UnwrapFrameworkContext(ctx context.Context, expectedForwardKey string) (context.Context, bool) {
+	switch c := ctx.(type) {
+	case *serverEntryContext:
+		return c.Context, true
+	case *forwardStringContext:
+		if c.key == expectedForwardKey {
+			return c.Context, true
+		}
+	case *stringValueContext:
+		if c.key == expectedForwardKey {
+			return c.Context, true
+		}
+	}
+	return ctx, false
 }
