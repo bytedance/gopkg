@@ -43,11 +43,21 @@ func (c *nodeCache) casSnap(entries []Entry, source *node) *ForwardMetaSnapshot 
 	return c.loadSnap()
 }
 
+func (c *nodeCache) casRawSnap(raw []ForwardRawKV, source *node) *ForwardMetaSnapshot {
+	snap := &ForwardMetaSnapshot{source: source, rawPersistent: raw}
+	if atomic.CompareAndSwapPointer(&c.snap, nil, unsafe.Pointer(snap)) {
+		return snap
+	}
+	return c.loadSnap()
+}
+
 // ForwardMetaSnapshot is the immutable, deduped forward view of one metainfo
 // node. It is request/attempt scoped and must not be shared across requests.
 type ForwardMetaSnapshot struct {
-	source  *node
-	entries []Entry
+	source        *node
+	entries       []Entry
+	rawPersistent []ForwardRawKV
+	lazyEntries   unsafe.Pointer // *[]Entry
 }
 
 // SnapshotForward returns a forward snapshot of the metainfo in ctx. The
@@ -68,6 +78,19 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 		if snap := c.loadSnap(); snap != nil {
 			return ctx, snap
 		}
+	}
+	if n.persistentDeduped && len(n.transient) == 0 && len(n.persistent) > 0 {
+		raw := asForwardRawKV(n.persistent)
+		c := &nodeCache{snapVal: ForwardMetaSnapshot{source: n, rawPersistent: raw}}
+		c.snap = unsafe.Pointer(&c.snapVal)
+		if atomic.CompareAndSwapPointer(&n.cache, nil, unsafe.Pointer(c)) {
+			return ctx, &c.snapVal
+		}
+		existing := n.loadCache()
+		if snap := existing.loadSnap(); snap != nil {
+			return ctx, snap
+		}
+		return ctx, existing.casRawSnap(raw, n)
 	}
 	// transferForward maps n.transient -> stale, clears transient, keeps persistent.
 	total := len(n.transient) + len(n.persistent)
@@ -161,13 +184,52 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 	return ctx, existing.casSnap(entries, n)
 }
 
+// RawPersistent returns the unprefixed, already deduplicated persistent pairs
+// when this snapshot is backed directly by a deduped node with no transient
+// entries, including after lazy Entries() materialization populates lazyEntries.
+// Returns nil when eager entries are already populated or no raw entries exist.
+func (s *ForwardMetaSnapshot) RawPersistent() []ForwardRawKV {
+	if s == nil || s.entries != nil || len(s.rawPersistent) == 0 {
+		return nil
+	}
+	return s.rawPersistent
+}
+
 // Entries returns the prefixed, deduped forward entries. The slice is owned by
 // the snapshot and must not be modified.
 func (s *ForwardMetaSnapshot) Entries() []Entry {
 	if s == nil {
 		return nil
 	}
-	return s.entries
+	if s.entries != nil || len(s.rawPersistent) == 0 {
+		return s.entries
+	}
+	if p := (*[]Entry)(atomic.LoadPointer(&s.lazyEntries)); p != nil {
+		return *p
+	}
+	raw := s.rawPersistent
+	entries := make([]Entry, len(raw))
+	var keyBytes int
+	for i := range raw {
+		keyBytes += len(PrefixPersistent) + len(raw[i].Key)
+	}
+	var sb strings.Builder
+	sb.Grow(keyBytes)
+	for i := range raw {
+		sb.WriteString(PrefixPersistent)
+		sb.WriteString(raw[i].Key)
+	}
+	all := sb.String()
+	off := 0
+	for i := range raw {
+		n := len(PrefixPersistent) + len(raw[i].Key)
+		entries[i] = Entry{Key: all[off : off+n], Value: raw[i].Value, Category: CategoryPersistent}
+		off += n
+	}
+	if atomic.CompareAndSwapPointer(&s.lazyEntries, nil, unsafe.Pointer(&entries)) {
+		return entries
+	}
+	return *(*[]Entry)(atomic.LoadPointer(&s.lazyEntries))
 }
 
 // Len returns the number of deduped forward entries.
@@ -175,17 +237,24 @@ func (s *ForwardMetaSnapshot) Len() int {
 	if s == nil {
 		return 0
 	}
-	return len(s.entries)
+	if s.entries != nil {
+		return len(s.entries)
+	}
+	return len(s.rawPersistent)
 }
 
 // Map returns a fresh prefixed map for consumers that need a mutable map. The
 // snapshot itself stays immutable.
 func (s *ForwardMetaSnapshot) Map() map[string]string {
-	if s == nil || len(s.entries) == 0 {
+	if s == nil {
 		return nil
 	}
-	m := make(map[string]string, len(s.entries))
-	for _, e := range s.entries {
+	entries := s.Entries()
+	if len(entries) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(entries))
+	for _, e := range entries {
 		m[e.Key] = e.Value
 	}
 	return m
@@ -193,9 +262,10 @@ func (s *ForwardMetaSnapshot) Map() map[string]string {
 
 func (c *nodeCache) getOrInitMapLocked(s *ForwardMetaSnapshot) map[string]string {
 	if atomic.LoadUint32(&c.mapSet) == 0 {
-		if len(s.entries) > 0 {
-			m := make(map[string]string, len(s.entries))
-			for _, e := range s.entries {
+		entries := s.Entries()
+		if len(entries) > 0 {
+			m := make(map[string]string, len(entries))
+			for _, e := range entries {
 				m[e.Key] = e.Value
 			}
 			c.mapCache = m
@@ -251,7 +321,7 @@ func (s *ForwardMetaSnapshot) cachedJSON(uem map[string]string, build func(map[s
 		}
 		return build(m)
 	}
-	if s == nil || len(s.entries) == 0 {
+	if s == nil || s.Len() == 0 {
 		return "", nil
 	}
 	if s.source == nil {

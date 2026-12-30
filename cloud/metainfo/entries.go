@@ -84,6 +84,17 @@ func SetServerMetaInfoFromEntries(ctx context.Context, entries []Entry) context.
 type ServerMetaSink struct {
 	kvs    []kv
 	np, nt int
+	node   *node
+}
+
+// MarkPersistentDeduped marks the server entry node's persistent slice as
+// already deduplicated so SnapshotForward can skip hashing and key prefixing
+// when no transient entries are present.
+func (w *ServerMetaSink) MarkPersistentDeduped() {
+	if w == nil || w.node == nil || w.np == 0 {
+		return
+	}
+	w.node.persistentDeduped = true
 }
 
 func (w *ServerMetaSink) SetPersistent(i int, key, val string) {
@@ -172,7 +183,7 @@ func PrepareServerMeta(ctx context.Context, np, nt, ns int) (context.Context, Se
 	r.forward.persistent = kvs[:np:np]
 	r.forward.transient = kvs[np : np+nt : np+nt]
 	r.forward.stale = kvs[np+nt : total : total]
-	return r, ServerMetaSink{kvs: kvs, np: np, nt: nt}, true
+	return r, ServerMetaSink{kvs: kvs, np: np, nt: nt, node: &r.forward}, true
 }
 
 type serverEntryContext struct {

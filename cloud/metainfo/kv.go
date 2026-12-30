@@ -28,6 +28,28 @@ type kv struct {
 	val string
 }
 
+// ForwardRawKV is a read-only view of one persistent metainfo entry whose key
+// has not yet been prefixed with PrefixPersistent.
+type ForwardRawKV struct {
+	Key   string
+	Value string
+}
+
+func asForwardRawKV(src []kv) []ForwardRawKV {
+	if len(src) == 0 {
+		return nil
+	}
+	const (
+		_ = uint(unsafe.Sizeof(kv{}) - unsafe.Sizeof(ForwardRawKV{}))
+		_ = uint(unsafe.Sizeof(ForwardRawKV{}) - unsafe.Sizeof(kv{}))
+		_ = uint(unsafe.Offsetof(kv{}.key) - unsafe.Offsetof(ForwardRawKV{}.Key))
+		_ = uint(unsafe.Offsetof(ForwardRawKV{}.Key) - unsafe.Offsetof(kv{}.key))
+		_ = uint(unsafe.Offsetof(kv{}.val) - unsafe.Offsetof(ForwardRawKV{}.Value))
+		_ = uint(unsafe.Offsetof(ForwardRawKV{}.Value) - unsafe.Offsetof(kv{}.val))
+	)
+	return unsafe.Slice((*ForwardRawKV)(unsafe.Pointer(&src[0])), len(src))
+}
+
 func newNodeFromMaps(persistent, transient, stale kvstore) *node {
 	ps, ts, sz := persistent.size(), transient.size(), stale.size()
 	// make slices together to reduce malloc cost
@@ -36,6 +58,7 @@ func newNodeFromMaps(persistent, transient, stale kvstore) *node {
 	nd.persistent = kvs[:ps]
 	nd.transient = kvs[ps : ps+ts]
 	nd.stale = kvs[ps+ts:]
+	nd.persistentDeduped = ps > 0
 
 	i := 0
 	for k, v := range persistent {
@@ -66,6 +89,11 @@ type node struct {
 	// change) starts with a nil cache, so stale snapshots cannot survive a
 	// metainfo update.
 	cache unsafe.Pointer
+
+	// persistentDeduped reports that persistent contains no duplicate keys,
+	// allowing SnapshotForward to expose RawPersistent without re-hashing
+	// when transient is empty.
+	persistentDeduped bool
 }
 
 // clone returns a new node with the same slices and an empty snapshot cache.
@@ -73,9 +101,10 @@ type node struct {
 // both trip copylocks and leak a snapshot from the previous metainfo state.
 func (n *node) clone() *node {
 	return &node{
-		persistent: n.persistent,
-		transient:  n.transient,
-		stale:      n.stale,
+		persistent:        n.persistent,
+		transient:         n.transient,
+		stale:             n.stale,
+		persistentDeduped: n.persistentDeduped,
 	}
 }
 
@@ -85,8 +114,9 @@ func (n *node) size() int {
 
 func (n *node) transferForward() (r *node) {
 	r = &node{
-		persistent: n.persistent,
-		stale:      n.transient,
+		persistent:        n.persistent,
+		stale:             n.transient,
+		persistentDeduped: n.persistentDeduped,
 	}
 	return
 }
@@ -99,7 +129,8 @@ func (n *node) addTransient(k, v string) *node {
 				key: k,
 				val: v,
 			}),
-			stale: res,
+			stale:             res,
+			persistentDeduped: n.persistentDeduped,
 		}
 	}
 
@@ -138,22 +169,25 @@ func (n *node) addPersistent(k, v string) *node {
 		key: k,
 		val: v,
 	})
+	r.persistentDeduped = n.persistentDeduped || len(n.persistent) == 0
 	return r
 }
 
 func (n *node) delTransient(k string) (r *node) {
 	if res, ok := remove(n.stale, k); ok {
 		return &node{
-			persistent: n.persistent,
-			transient:  n.transient,
-			stale:      res,
+			persistent:        n.persistent,
+			transient:         n.transient,
+			stale:             res,
+			persistentDeduped: n.persistentDeduped,
 		}
 	}
 	if res, ok := remove(n.transient, k); ok {
 		return &node{
-			persistent: n.persistent,
-			transient:  res,
-			stale:      n.stale,
+			persistent:        n.persistent,
+			transient:         res,
+			stale:             n.stale,
+			persistentDeduped: n.persistentDeduped,
 		}
 	}
 	return n
@@ -162,9 +196,10 @@ func (n *node) delTransient(k string) (r *node) {
 func (n *node) delPersistent(k string) (r *node) {
 	if res, ok := remove(n.persistent, k); ok {
 		return &node{
-			persistent: res,
-			transient:  n.transient,
-			stale:      n.stale,
+			persistent:        res,
+			transient:         n.transient,
+			stale:             n.stale,
+			persistentDeduped: n.persistentDeduped && len(res) > 0,
 		}
 	}
 	return n

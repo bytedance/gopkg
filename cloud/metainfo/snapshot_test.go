@@ -181,6 +181,146 @@ func TestSnapshotForwardDirectNodeDuplicates(t *testing.T) {
 	}
 }
 
+func TestSnapshotForwardDedupedServerNodeZeroAlloc(t *testing.T) {
+	ctx, sink, ok := PrepareServerMeta(context.Background(), 2, 0, 0)
+	if !ok {
+		t.Fatal("PrepareServerMeta failed")
+	}
+	sink.SetPersistent(0, "p1", "v1")
+	sink.SetPersistent(1, "p2", "v2")
+	sink.MarkPersistentDeduped()
+
+	// Warm the node cache once; repeated SnapshotForward calls on the same
+	// request context must do 0 allocations and expose raw persistent entries.
+	_, snap := SnapshotForward(ctx)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, snap = SnapshotForward(ctx)
+	}); allocs != 0 {
+		t.Fatalf("SnapshotForward deduped server node allocated %.2f, want 0", allocs)
+	}
+	if snap.Len() != 2 {
+		t.Fatalf("snap.Len() = %d, want 2", snap.Len())
+	}
+	raw := snap.RawPersistent()
+	if len(raw) != 2 || raw[0].Key != "p1" || raw[0].Value != "v1" || raw[1].Key != "p2" || raw[1].Value != "v2" {
+		t.Fatalf("unexpected raw persistent: %+v", raw)
+	}
+	m := snap.Map()
+	if m[PrefixPersistent+"p1"] != "v1" || m[PrefixPersistent+"p2"] != "v2" || len(m) != 2 {
+		t.Fatalf("unexpected Map() on raw persistent snapshot: %+v", m)
+	}
+	j, err := snap.CachedJSONReadOnly(nil, func(kv map[string]string) (string, error) {
+		if kv[PrefixPersistent+"p1"] != "v1" || kv[PrefixPersistent+"p2"] != "v2" || len(kv) != 2 {
+			return "", fmt.Errorf("unexpected json map: %+v", kv)
+		}
+		return "ok", nil
+	})
+	if err != nil || j != "ok" {
+		t.Fatalf("CachedJSONReadOnly failed: j=%q err=%v", j, err)
+	}
+	entries := snap.Entries()
+	if len(entries) != 2 || entries[0].Key != PrefixPersistent+"p1" || entries[1].Key != PrefixPersistent+"p2" {
+		t.Fatalf("unexpected lazy entries: %+v", entries)
+	}
+	// Derived node with persistent mutation must NOT reuse raw fastSnap.
+	derived := WithPersistentValue(ctx, "p3", "v3")
+	_, dsnap := SnapshotForward(derived)
+	if dsnap == snap || dsnap.Len() != 3 {
+		t.Fatalf("derived snapshot mismatch: same=%v len=%d", dsnap == snap, dsnap.Len())
+	}
+	// Concurrent Entries() materialization under -race.
+	ctx2, sink2, ok := PrepareServerMeta(context.Background(), 2, 0, 0)
+	if !ok {
+		t.Fatal("PrepareServerMeta failed")
+	}
+	sink2.SetPersistent(0, "a", "1")
+	sink2.SetPersistent(1, "b", "2")
+	sink2.MarkPersistentDeduped()
+	_, snap2 := SnapshotForward(ctx2)
+	done := make(chan struct{}, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			e := snap2.Entries()
+			if len(e) != 2 || e[0].Key != PrefixPersistent+"a" {
+				t.Errorf("concurrent Entries mismatch: %+v", e)
+			}
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+
+	// PrepareServerMeta with BOTH persistent and transient entries must keep
+	// RawPersistent() alive across TransferForwardWithString and TransferForward.
+	ctx3, sink3, ok := PrepareServerMeta(context.Background(), 2, 1, 0)
+	if !ok {
+		t.Fatal("PrepareServerMeta (2,1,0) failed")
+	}
+	sink3.SetPersistent(0, "p1", "v1")
+	sink3.SetPersistent(1, "p2", "v2")
+	sink3.SetTransient(0, "t1", "tv1")
+	sink3.MarkPersistentDeduped()
+
+	fwdCtx := TransferForwardWithString(ctx3, "method", "QueryData")
+	_, fsnap := SnapshotForward(fwdCtx)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, fsnap = SnapshotForward(fwdCtx)
+	}); allocs != 0 {
+		t.Fatalf("SnapshotForward after TransferForwardWithString allocated %.2f, want 0", allocs)
+	}
+	if raw := fsnap.RawPersistent(); len(raw) != 2 || raw[0].Key != "p1" || raw[1].Key != "p2" {
+		t.Fatalf("unexpected raw persistent after TransferForwardWithString: %+v", raw)
+	}
+
+	tfCtx := TransferForward(ctx3)
+	_, tfsnap := SnapshotForward(tfCtx)
+	if raw := tfsnap.RawPersistent(); len(raw) != 2 {
+		t.Fatalf("unexpected raw persistent after TransferForward: %+v", raw)
+	}
+
+	// WithPersistentValue on a deduped node updates in place or appends uniquely.
+	updCtx := WithPersistentValue(fwdCtx, "p1", "v1-new")
+	_, usnap := SnapshotForward(updCtx)
+	if raw := usnap.RawPersistent(); len(raw) != 2 || raw[0].Value != "v1-new" || raw[1].Key != "p2" {
+		t.Fatalf("unexpected raw persistent after WithPersistentValue: %+v", raw)
+	}
+	// WithPersistentValues on empty ctx sets persistentDeduped.
+	freshCtx := WithPersistentValues(context.Background(), "k1", "v1", "k1", "v2", "k2", "v3")
+	_, freshSnap := SnapshotForward(freshCtx)
+	if raw := freshSnap.RawPersistent(); len(raw) != 2 || raw[0].Key != "k1" || raw[0].Value != "v2" || raw[1].Key != "k2" {
+		t.Fatalf("unexpected raw persistent from WithPersistentValues: %+v", raw)
+	}
+	// WithValue -> WithPersistentValue -> TransferForward preserves deduped RawPersistent.
+	tvCtx := WithValue(context.Background(), "t", "1")
+	tvpCtx := WithPersistentValue(tvCtx, "p", "2")
+	tvpFwd := TransferForward(tvpCtx)
+	_, tvpSnap := SnapshotForward(tvpFwd)
+	if raw := tvpSnap.RawPersistent(); len(raw) != 1 || raw[0].Key != "p" || raw[0].Value != "2" {
+		t.Fatalf("unexpected raw persistent after WithValue->WithPersistentValue->TransferForward: %+v", raw)
+	}
+	wantTVP := map[string]string{}
+	SaveMetaInfoToMap(tvpFwd, wantTVP)
+	if got := tvpSnap.Map(); !reflect.DeepEqual(got, wantTVP) {
+		t.Fatalf("tvp Map mismatch: got=%+v want=%+v", got, wantTVP)
+	}
+	// WithValue -> WithPersistentValues -> TransferForward preserves deduped RawPersistent.
+	tvpsCtx := WithPersistentValues(tvCtx, "p1", "1", "p2", "2", "p1", "3")
+	tvpsFwd := TransferForward(tvpsCtx)
+	_, tvpsSnap := SnapshotForward(tvpsFwd)
+	if raw := tvpsSnap.RawPersistent(); len(raw) != 2 || raw[0].Key != "p1" || raw[0].Value != "3" || raw[1].Key != "p2" || raw[1].Value != "2" {
+		t.Fatalf("unexpected raw persistent after WithValue->WithPersistentValues->TransferForward: %+v", raw)
+	}
+	wantTVPS := map[string]string{}
+	SaveMetaInfoToMap(tvpsFwd, wantTVPS)
+	if got := tvpsSnap.Map(); !reflect.DeepEqual(got, wantTVPS) {
+		t.Fatalf("tvps Map mismatch: got=%+v want=%+v", got, wantTVPS)
+	}
+	if entries := tvpsSnap.Entries(); len(entries) != 2 || entries[0].Key != PrefixPersistent+"p1" || entries[0].Value != "3" || entries[1].Key != PrefixPersistent+"p2" || entries[1].Value != "2" {
+		t.Fatalf("tvps Entries mismatch: %+v", entries)
+	}
+}
+
 func TestBackwardInlineReserveMapSpillBoundary(t *testing.T) {
 	ctx := WithBackwardValuesToSendInline(context.Background())
 	for _, total := range []int{4, 5, 10, 11, 20} {

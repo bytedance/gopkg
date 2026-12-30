@@ -205,7 +205,8 @@ func WithPersistentValue(ctx context.Context, k, v string) context.Context {
 		}
 	} else {
 		return withNode(ctx, &node{
-			persistent: []kv{{key: k, val: v}},
+			persistent:        []kv{{key: k, val: v}},
+			persistentDeduped: true,
 		})
 	}
 	return ctx
@@ -265,11 +266,14 @@ func WithPersistentValues(ctx context.Context, kvs ...string) context.Context {
 	}
 
 	var n *node
+	wasEmpty := false
 	if m := getNode(ctx); m != nil {
+		wasEmpty = len(m.persistent) == 0
 		n = m.clone()
 		n.persistent = make([]kv, len(m.persistent), len(m.persistent)+kvLen)
 		copy(n.persistent, m.persistent)
 	} else {
+		wasEmpty = true
 		n = &node{
 			persistent: make([]kv, 0, kvLen),
 		}
@@ -290,6 +294,9 @@ func WithPersistentValues(ctx context.Context, kvs ...string) context.Context {
 		} else {
 			n.persistent = append(n.persistent, kv{key: key, val: val})
 		}
+	}
+	if wasEmpty && len(n.persistent) > 0 {
+		n.persistentDeduped = true
 	}
 
 	return withNode(ctx, n)
