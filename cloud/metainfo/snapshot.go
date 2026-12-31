@@ -52,6 +52,29 @@ func (n *node) markPersistentDeduped() {
 	atomic.CompareAndSwapPointer(&n.cache, nil, unsafe.Pointer(dedupedNodeSentinel))
 }
 
+func (n *node) installCache(c *nodeCache) *ForwardMetaSnapshot {
+	for {
+		cur := n.loadCacheRaw()
+		if cur == nil || cur == unsafe.Pointer(dedupedNodeSentinel) {
+			if cur == unsafe.Pointer(dedupedNodeSentinel) {
+				c.persistentDeduped = true
+			}
+			if atomic.CompareAndSwapPointer(&n.cache, cur, unsafe.Pointer(c)) {
+				return &c.snapVal
+			}
+			continue
+		}
+		existing := (*nodeCache)(cur)
+		if snap := existing.loadSnap(); snap != nil {
+			return snap
+		}
+		if len(c.snapVal.rawPersistent) > 0 && c.snapVal.entries == nil {
+			return existing.casRawSnap(c.snapVal.rawPersistent, n)
+		}
+		return existing.casSnap(c.snapVal.entries, n)
+	}
+}
+
 func (c *nodeCache) loadSnap() *ForwardMetaSnapshot {
 	return (*ForwardMetaSnapshot)(atomic.LoadPointer(&c.snap))
 }
@@ -97,15 +120,12 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 	}
 	rawCache := n.loadCacheRaw()
 	deduped := false
-	var expected unsafe.Pointer
 	if rawCache != nil {
 		c := (*nodeCache)(rawCache)
 		if rawCache != unsafe.Pointer(dedupedNodeSentinel) {
 			if snap := c.loadSnap(); snap != nil {
 				return ctx, snap
 			}
-		} else {
-			expected = rawCache
 		}
 		deduped = c.persistentDeduped
 	}
@@ -116,14 +136,7 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 			snapVal:           ForwardMetaSnapshot{source: n, rawPersistent: raw},
 		}
 		c.snap = unsafe.Pointer(&c.snapVal)
-		if atomic.CompareAndSwapPointer(&n.cache, expected, unsafe.Pointer(c)) {
-			return ctx, &c.snapVal
-		}
-		existing := n.loadCache()
-		if snap := existing.loadSnap(); snap != nil {
-			return ctx, snap
-		}
-		return ctx, existing.casRawSnap(raw, n)
+		return ctx, n.installCache(c)
 	}
 	// transferForward maps n.transient -> stale, clears transient, keeps persistent.
 	total := len(n.transient) + len(n.persistent)
@@ -210,14 +223,7 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 		snapVal:           ForwardMetaSnapshot{source: n, entries: entries},
 	}
 	c.snap = unsafe.Pointer(&c.snapVal)
-	if atomic.CompareAndSwapPointer(&n.cache, expected, unsafe.Pointer(c)) {
-		return ctx, &c.snapVal
-	}
-	existing := n.loadCache()
-	if snap := existing.loadSnap(); snap != nil {
-		return ctx, snap
-	}
-	return ctx, existing.casSnap(entries, n)
+	return ctx, n.installCache(c)
 }
 
 // RawPersistent returns the unprefixed, already deduplicated persistent pairs

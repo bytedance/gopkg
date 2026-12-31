@@ -390,3 +390,28 @@ func TestSidecarAuditMetainfoFixes(t *testing.T) {
 		t.Fatalf("second PublishBackwardValues overwrote parent: v=%q ok=%v", v, ok)
 	}
 }
+
+func TestSnapshotForwardConcurrentMarkDedupedNoPanic(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		nd := &node{persistent: []kv{{key: "p", val: "1"}}}
+		ctx := withNode(context.Background(), nd)
+		start := make(chan struct{})
+		done := make(chan struct{}, 2)
+		go func() {
+			<-start
+			nd.markPersistentDeduped()
+			done <- struct{}{}
+		}()
+		go func() {
+			<-start
+			_, s := SnapshotForward(ctx)
+			if s == nil || s.Len() != 1 {
+				t.Errorf("unexpected snapshot: %+v", s)
+			}
+			done <- struct{}{}
+		}()
+		close(start)
+		<-done
+		<-done
+	}
+}
