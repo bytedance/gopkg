@@ -16,6 +16,7 @@ package metainfo
 
 import (
 	"context"
+	"unsafe"
 )
 
 // The prefix listed below may be used to tag the types of values when there is no context to carry them.
@@ -205,8 +206,8 @@ func WithPersistentValue(ctx context.Context, k, v string) context.Context {
 		}
 	} else {
 		return withNode(ctx, &node{
-			persistent:        []kv{{key: k, val: v}},
-			persistentDeduped: true,
+			persistent: []kv{{key: k, val: v}},
+			cache:      unsafe.Pointer(dedupedNodeSentinel),
 		})
 	}
 	return ctx
@@ -296,7 +297,7 @@ func WithPersistentValues(ctx context.Context, kvs ...string) context.Context {
 		}
 	}
 	if wasEmpty && len(n.persistent) > 0 {
-		n.persistentDeduped = true
+		n.cache = unsafe.Pointer(dedupedNodeSentinel)
 	}
 
 	return withNode(ctx, n)

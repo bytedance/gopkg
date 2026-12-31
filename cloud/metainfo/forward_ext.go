@@ -102,7 +102,7 @@ func TransferForwardWithString(ctx context.Context, key, value string) context.C
 		Context: ctx,
 		key:     key,
 		value:   boxString(value),
-		forward: node{persistent: n.persistent, stale: n.transient, persistentDeduped: n.persistentDeduped},
+		forward: node{persistent: n.persistent, stale: n.transient, cache: dedupedCachePtr(n.isPersistentDeduped())},
 	}
 }
 

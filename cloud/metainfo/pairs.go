@@ -34,6 +34,9 @@ func SetMetaInfoFromPairs(ctx context.Context, kvs []string) context.Context {
 	if nd := getNode(ctx); nd != nil && nd.size() > 0 {
 		m := make(map[string]string, len(kvs)/2)
 		for i := 0; i+1 < len(kvs); i += 2 {
+			if len(kvs[i]) == 0 || len(kvs[i+1]) == 0 {
+				continue
+			}
 			m[kvs[i]] = kvs[i+1]
 		}
 		return SetMetaInfoFromMap(ctx, m)

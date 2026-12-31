@@ -342,3 +342,51 @@ func TestBackwardInlineReserveMapSpillBoundary(t *testing.T) {
 	}
 	_ = ctx
 }
+
+func TestSidecarAuditMetainfoFixes(t *testing.T) {
+	if got := unsafe.Sizeof(node{}); got > 80 {
+		t.Fatalf("node size %d exceeds 80 bytes", got)
+	}
+	if got := SetServerMetaInfoFromEntries(nil, []Entry{{Key: "k", Value: "v"}}); got != nil {
+		t.Fatalf("expected nil for nil ctx, got %v", got)
+	}
+	base := WithValue(context.Background(), "base", "1")
+	pctx := SetMetaInfoFromPairs(base, []string{
+		PrefixPersistent + "k", "v1",
+		PrefixPersistent + "k", "",
+	})
+	if v, ok := GetPersistentValue(pctx, "k"); !ok || v != "v1" {
+		t.Fatalf("pairs empty value clobbered key: v=%q ok=%v", v, ok)
+	}
+	ectx := SetMetaInfoFromEntries(base, []Entry{
+		{Key: "k", Value: "v1", Category: CategoryPersistent},
+		{Key: "k", Value: "", Category: CategoryPersistent},
+		{Key: "UPSTREAM_x", Value: "v", Category: CategoryTransient},
+	})
+	if v, ok := GetPersistentValue(ectx, "k"); !ok || v != "v1" {
+		t.Fatalf("entries empty value clobbered key: v=%q ok=%v", v, ok)
+	}
+	if v, ok := GetValue(ectx, "UPSTREAM_x"); !ok || v != "v" {
+		t.Fatalf("entries misclassified transient UPSTREAM_ key: v=%q ok=%v", v, ok)
+	}
+	dedupCtx := WithPersistentValue(context.Background(), "p", "1")
+	_, s1 := SnapshotForward(dedupCtx)
+	if len(s1.RawPersistent()) != 1 {
+		t.Fatalf("expected RawPersistent on deduped node")
+	}
+	fwdCtx := TransferForward(dedupCtx)
+	_, s2 := SnapshotForward(fwdCtx)
+	if raw := s2.RawPersistent(); len(raw) != 1 || raw[0].Key != "p" || raw[0].Value != "1" {
+		t.Fatalf("expected RawPersistent after SnapshotForward->TransferForward, got %+v", raw)
+	}
+	parent := WithBackwardValues(context.Background())
+	SetBackwardValue(parent, "seed", "1")
+	attempt := ForkBackwardValues(parent)
+	SetBackwardValue(attempt, "k", "v1")
+	PublishBackwardValues(attempt)
+	SetBackwardValue(parent, "k", "v2")
+	PublishBackwardValues(attempt)
+	if v, ok := RecvBackwardValue(parent, "k"); !ok || v != "v2" {
+		t.Fatalf("second PublishBackwardValues overwrote parent: v=%q ok=%v", v, ok)
+	}
+}

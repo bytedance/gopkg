@@ -42,18 +42,34 @@ func SetMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Contex
 		return ctx
 	}
 	if nd := getNode(ctx); nd != nil && nd.size() > 0 {
-		m := make(map[string]string, len(entries))
+		mapSize := len(entries)
+		persistent := newKVStore(mapSize)
+		transient := newKVStore(mapSize)
+		stale := newKVStore(mapSize)
+		sliceToMap(nd.persistent, persistent)
+		sliceToMap(nd.transient, transient)
+		sliceToMap(nd.stale, stale)
 		for _, e := range entries {
+			if len(e.Key) == 0 || len(e.Value) == 0 {
+				continue
+			}
 			switch e.Category {
 			case CategoryTransient:
-				m[PrefixTransient+e.Key] = e.Value
+				transient[e.Key] = e.Value
 			case CategoryStale:
-				m[PrefixTransientUpstream+e.Key] = e.Value
+				stale[e.Key] = e.Value
 			default:
-				m[PrefixPersistent+e.Key] = e.Value
+				persistent[e.Key] = e.Value
 			}
 		}
-		return SetMetaInfoFromMap(ctx, m)
+		res := ctx
+		if persistent.size()+transient.size()+stale.size() > 0 {
+			res = withNode(ctx, newNodeFromMaps(persistent, transient, stale))
+		}
+		persistent.recycle()
+		transient.recycle()
+		stale.recycle()
+		return res
 	}
 	nd := new(node)
 	if !fillEntryNode(nd, entries) {
@@ -65,7 +81,10 @@ func SetMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Contex
 // SetServerMetaInfoFromEntries publishes the incoming forward metadata and
 // its outgoing backward collector at the same server ReadMeta boundary.
 func SetServerMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Context {
-	if old := getNode(ctx); ctx == nil || len(entries) == 0 || (old != nil && old.size() > 0) {
+	if ctx == nil {
+		return nil
+	}
+	if old := getNode(ctx); len(entries) == 0 || (old != nil && old.size() > 0) {
 		return WithBackwardValuesToSend(SetMetaInfoFromEntries(ctx, entries))
 	}
 	if hasBackwardStore(ctx.Value(bwCtxKeySend)) {
@@ -94,7 +113,7 @@ func (w *ServerMetaSink) MarkPersistentDeduped() {
 	if w == nil || w.node == nil || w.np == 0 {
 		return
 	}
-	w.node.persistentDeduped = true
+	w.node.markPersistentDeduped()
 }
 
 func (w *ServerMetaSink) SetPersistent(i int, key, val string) {

@@ -58,7 +58,9 @@ func newNodeFromMaps(persistent, transient, stale kvstore) *node {
 	nd.persistent = kvs[:ps]
 	nd.transient = kvs[ps : ps+ts]
 	nd.stale = kvs[ps+ts:]
-	nd.persistentDeduped = ps > 0
+	if ps > 0 {
+		nd.cache = unsafe.Pointer(dedupedNodeSentinel)
+	}
 
 	i := 0
 	for k, v := range persistent {
@@ -85,15 +87,17 @@ type node struct {
 
 	// cache is the request-scoped forward snapshot cache (*nodeCache).
 	// The node is shared by every RPC of one HTTP request; SnapshotForward
-	// builds the snapshot once and reuses it. A new node (any metainfo
-	// change) starts with a nil cache, so stale snapshots cannot survive a
-	// metainfo update.
+	// builds the snapshot once and reuses it. A nil cache means neither cached
+	// nor proven deduped; dedupedNodeSentinel marks a node whose persistent
+	// slice is already deduplicated without inflating node beyond 80 bytes.
 	cache unsafe.Pointer
+}
 
-	// persistentDeduped reports that persistent contains no duplicate keys,
-	// allowing SnapshotForward to expose RawPersistent without re-hashing
-	// when transient is empty.
-	persistentDeduped bool
+func dedupedCachePtr(deduped bool) unsafe.Pointer {
+	if deduped {
+		return unsafe.Pointer(dedupedNodeSentinel)
+	}
+	return nil
 }
 
 // clone returns a new node with the same slices and an empty snapshot cache.
@@ -101,10 +105,10 @@ type node struct {
 // both trip copylocks and leak a snapshot from the previous metainfo state.
 func (n *node) clone() *node {
 	return &node{
-		persistent:        n.persistent,
-		transient:         n.transient,
-		stale:             n.stale,
-		persistentDeduped: n.persistentDeduped,
+		persistent: n.persistent,
+		transient:  n.transient,
+		stale:      n.stale,
+		cache:      dedupedCachePtr(n.isPersistentDeduped()),
 	}
 }
 
@@ -114,9 +118,9 @@ func (n *node) size() int {
 
 func (n *node) transferForward() (r *node) {
 	r = &node{
-		persistent:        n.persistent,
-		stale:             n.transient,
-		persistentDeduped: n.persistentDeduped,
+		persistent: n.persistent,
+		stale:      n.transient,
+		cache:      dedupedCachePtr(n.isPersistentDeduped()),
 	}
 	return
 }
@@ -129,8 +133,8 @@ func (n *node) addTransient(k, v string) *node {
 				key: k,
 				val: v,
 			}),
-			stale:             res,
-			persistentDeduped: n.persistentDeduped,
+			stale: res,
+			cache: dedupedCachePtr(n.isPersistentDeduped()),
 		}
 	}
 
@@ -169,25 +173,27 @@ func (n *node) addPersistent(k, v string) *node {
 		key: k,
 		val: v,
 	})
-	r.persistentDeduped = n.persistentDeduped || len(n.persistent) == 0
+	if len(n.persistent) == 0 {
+		r.cache = unsafe.Pointer(dedupedNodeSentinel)
+	}
 	return r
 }
 
 func (n *node) delTransient(k string) (r *node) {
 	if res, ok := remove(n.stale, k); ok {
 		return &node{
-			persistent:        n.persistent,
-			transient:         n.transient,
-			stale:             res,
-			persistentDeduped: n.persistentDeduped,
+			persistent: n.persistent,
+			transient:  n.transient,
+			stale:      res,
+			cache:      dedupedCachePtr(n.isPersistentDeduped()),
 		}
 	}
 	if res, ok := remove(n.transient, k); ok {
 		return &node{
-			persistent:        n.persistent,
-			transient:         res,
-			stale:             n.stale,
-			persistentDeduped: n.persistentDeduped,
+			persistent: n.persistent,
+			transient:  res,
+			stale:      n.stale,
+			cache:      dedupedCachePtr(n.isPersistentDeduped()),
 		}
 	}
 	return n
@@ -196,10 +202,10 @@ func (n *node) delTransient(k string) (r *node) {
 func (n *node) delPersistent(k string) (r *node) {
 	if res, ok := remove(n.persistent, k); ok {
 		return &node{
-			persistent:        res,
-			transient:         n.transient,
-			stale:             n.stale,
-			persistentDeduped: n.persistentDeduped && len(res) > 0,
+			persistent: res,
+			transient:  n.transient,
+			stale:      n.stale,
+			cache:      dedupedCachePtr(n.isPersistentDeduped() && len(res) > 0),
 		}
 	}
 	return n
