@@ -350,3 +350,36 @@ func BenchmarkPanelOpenParallel2Cores_IsAllowed(b *testing.B) {
 		}
 	})
 }
+
+func TestPanelCloseRestartSharedTicker(t *testing.T) {
+	// A BucketTime unused by other tests, so this test owns the shared ticker.
+	opt := Options{BucketTime: 3 * time.Millisecond, BucketNums: 100}
+
+	p1, err := NewPanel(nil, opt)
+	assert(t, err == nil)
+	p1.Close()
+	// Let the ticker goroutine exit, then close again: the repeated
+	// Close must not leave a stop signal for the next panel.
+	time.Sleep(50 * time.Millisecond)
+	p1.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	p2, err := NewPanel(nil, opt)
+	assert(t, err == nil)
+	defer p2.Close()
+	p2.Fail("k")
+
+	// The 300ms window must expire and the idle breaker be cleaned up,
+	// which only happens if p2's ticker is actually running.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(p2.DumpBreakers()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("breaker was not cleaned up: shared ticker is not running after restart")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Repeated closes of the replacement must not block or poison
+	// a later restart either.
+	p2.Close()
+	p2.Close()
+}

@@ -30,9 +30,7 @@ type panel struct {
 
 type sharedTicker struct {
 	sync.Mutex
-	started  bool
-	stopChan chan bool
-	ticker   *time.Ticker
+	stopChan chan struct{}
 	panels   map[*panel]struct{}
 }
 
@@ -66,14 +64,15 @@ func NewPanel(changeHandler PanelStateChangeHandler,
 		changeHandler:  changeHandler,
 	}
 	ti, _ := tickerMap.LoadOrStore(p.defaultOptions.BucketTime,
-		&sharedTicker{panels: make(map[*panel]struct{}), stopChan: make(chan bool, 1)})
+		&sharedTicker{panels: make(map[*panel]struct{})})
 	t := ti.(*sharedTicker)
 	t.Lock()
 	t.panels[p] = struct{}{}
-	if !t.started {
-		t.started = true
-		t.ticker = time.NewTicker(p.defaultOptions.BucketTime)
-		go t.tick(t.ticker)
+	if t.stopChan == nil {
+		// Each run owns its stop signal, even if a new panel starts
+		// before the previous ticker goroutine exits.
+		t.stopChan = make(chan struct{})
+		go t.tick(time.NewTicker(p.defaultOptions.BucketTime), t.stopChan)
 	}
 	t.Unlock()
 	return p, nil
@@ -162,21 +161,26 @@ func (p *panel) Close() {
 	t := ti.(*sharedTicker)
 	t.Lock()
 	delete(t.panels, p)
-	if len(t.panels) == 0 {
-		t.stopChan <- true
-		t.started = false
+	if len(t.panels) == 0 && t.stopChan != nil {
+		close(t.stopChan)
+		t.stopChan = nil
 	}
 	t.Unlock()
 }
 
 // tick .
-// pass ticker but not use t.ticker directly is to ignore race.
-func (t *sharedTicker) tick(ticker *time.Ticker) {
+func (t *sharedTicker) tick(ticker *time.Ticker, stop <-chan struct{}) {
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			t.Lock()
+			// A tick may have been waiting for the lock when the
+			// last panel closed.
+			if t.stopChan != stop {
+				t.Unlock()
+				return
+			}
 			for p := range t.panels {
 				p.breakers.Range(func(key string, value interface{}) bool {
 					if b, ok := value.(*breaker); ok {
@@ -190,10 +194,8 @@ func (t *sharedTicker) tick(ticker *time.Ticker) {
 				})
 			}
 			t.Unlock()
-		case stop := <-t.stopChan:
-			if stop {
-				return
-			}
+		case <-stop:
+			return
 		}
 	}
 }
