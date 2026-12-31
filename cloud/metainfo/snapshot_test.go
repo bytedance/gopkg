@@ -415,3 +415,44 @@ func TestSnapshotForwardConcurrentMarkDedupedNoPanic(t *testing.T) {
 		<-done
 	}
 }
+
+func TestForwardMetaSnapshotNestedCallbacksNoDeadlock(t *testing.T) {
+	ctx := WithPersistentValue(WithValue(context.Background(), "t1", "v1"), "p1", "pv1")
+	_, snap := SnapshotForward(ctx)
+	if snap == nil {
+		t.Fatal("nil snapshot")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		got := snap.CachedAny(func() any {
+			cm := snap.CachedMap()
+			j, err := snap.CachedJSON(nil, func(m map[string]string) (string, error) {
+				if len(m) != len(cm) {
+					return "", fmt.Errorf("map len mismatch: %d vs %d", len(m), len(cm))
+				}
+				return fmt.Sprintf("any-json=%d", len(m)), nil
+			})
+			if err != nil {
+				t.Errorf("nested CachedJSON err: %v", err)
+			}
+			return j
+		})
+		if got != "any-json=2" {
+			t.Errorf("CachedAny = %v, want any-json=2", got)
+		}
+	}()
+	<-done
+
+	ctx2 := WithPersistentValue(WithValue(context.Background(), "t2", "v2"), "p2", "pv2")
+	_, snap2 := SnapshotForward(ctx2)
+	j2, err := snap2.CachedJSONReadOnly(nil, func(m map[string]string) (string, error) {
+		av := snap2.CachedAny(func() any {
+			return fmt.Sprintf("ro=%d", len(snap2.CachedMap()))
+		})
+		return av.(string), nil
+	})
+	if err != nil || j2 != "ro=2" {
+		t.Fatalf("nested CachedJSONReadOnly = %q, %v", j2, err)
+	}
+}

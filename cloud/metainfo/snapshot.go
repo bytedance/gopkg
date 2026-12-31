@@ -376,19 +376,21 @@ func (s *ForwardMetaSnapshot) cachedJSON(uem map[string]string, build func(map[s
 	if atomic.LoadUint32(&c.jsonSet) != 0 {
 		return c.jsonStr, c.jsonErr
 	}
+	var m map[string]string
+	if readOnly {
+		m = s.CachedMap()
+	} else {
+		m = s.Map()
+	}
+	str, err := build(m)
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if atomic.LoadUint32(&c.jsonSet) == 0 {
-		var m map[string]string
-		if readOnly {
-			m = c.getOrInitMapLocked(s)
-		} else {
-			m = s.Map()
-		}
-		c.jsonStr, c.jsonErr = build(m)
+		c.jsonStr, c.jsonErr = str, err
 		atomic.StoreUint32(&c.jsonSet, 1)
 	}
-	return c.jsonStr, c.jsonErr
+	resStr, resErr := c.jsonStr, c.jsonErr
+	c.mu.Unlock()
+	return resStr, resErr
 }
 
 // CachedAny returns a request-scoped value built by build, caching it on the
@@ -405,11 +407,13 @@ func (s *ForwardMetaSnapshot) CachedAny(build func() any) any {
 	if atomic.LoadUint32(&c.anySet) != 0 {
 		return c.anyCache
 	}
+	val := build()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if atomic.LoadUint32(&c.anySet) == 0 {
-		c.anyCache = build()
+		c.anyCache = val
 		atomic.StoreUint32(&c.anySet, 1)
 	}
-	return c.anyCache
+	res := c.anyCache
+	c.mu.Unlock()
+	return res
 }
