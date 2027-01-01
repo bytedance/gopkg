@@ -8,25 +8,38 @@ import (
 	"unsafe"
 )
 
+const (
+	cacheFlagMapSet  uint32 = 1 << 0
+	cacheFlagJSONSet uint32 = 1 << 1
+	cacheFlagAnySet  uint32 = 1 << 2
+)
+
 // nodeCache is the request-scoped forward-snapshot cache. One node is shared
 // by every RPC of an HTTP request; the snapshot and the unmodified forward
-// JSON are built once and reused.
+// JSON are built once and reused. Pointer-bearing fields are packed first to
+// keep GC ptrdata at 128 B within the 160 B size class.
 type nodeCache struct {
-	snap    unsafe.Pointer // *ForwardMetaSnapshot (points to &snapVal)
-	snapVal ForwardMetaSnapshot
-
-	mu       sync.Mutex
+	snap     unsafe.Pointer // *ForwardMetaSnapshot (points to &snapVal)
+	snapVal  ForwardMetaSnapshot
 	mapCache map[string]string
-	mapSet   uint32
-
-	jsonStr string
-	jsonErr error
-	jsonSet uint32
-
+	jsonStr  string
+	jsonErr  error
 	anyCache any
-	anySet   uint32
 
+	mapMu             sync.Mutex
+	jsonMu            sync.Mutex
+	anyMu             sync.Mutex
+	flags             uint32
 	persistentDeduped bool
+}
+
+func (c *nodeCache) setFlag(bit uint32) {
+	for {
+		old := atomic.LoadUint32(&c.flags)
+		if old&bit != 0 || atomic.CompareAndSwapUint32(&c.flags, old, old|bit) {
+			return
+		}
+	}
 }
 
 var dedupedNodeSentinel = &nodeCache{persistentDeduped: true}
@@ -302,21 +315,6 @@ func (s *ForwardMetaSnapshot) Map() map[string]string {
 	return m
 }
 
-func (c *nodeCache) getOrInitMapLocked(s *ForwardMetaSnapshot) map[string]string {
-	if atomic.LoadUint32(&c.mapSet) == 0 {
-		entries := s.Entries()
-		if len(entries) > 0 {
-			m := make(map[string]string, len(entries))
-			for _, e := range entries {
-				m[e.Key] = e.Value
-			}
-			c.mapCache = m
-		}
-		atomic.StoreUint32(&c.mapSet, 1)
-	}
-	return c.mapCache
-}
-
 // CachedMap returns the read-only prefixed map of the request-scoped node.
 // Callers must not modify the returned map.
 func (s *ForwardMetaSnapshot) CachedMap() map[string]string {
@@ -330,24 +328,41 @@ func (s *ForwardMetaSnapshot) CachedMap() map[string]string {
 	if c == nil {
 		return s.Map()
 	}
-	if atomic.LoadUint32(&c.mapSet) != 0 {
+	if atomic.LoadUint32(&c.flags)&cacheFlagMapSet != 0 {
 		return c.mapCache
 	}
-	c.mu.Lock()
-	m := c.getOrInitMapLocked(s)
-	c.mu.Unlock()
+	c.mapMu.Lock()
+	if atomic.LoadUint32(&c.flags)&cacheFlagMapSet == 0 {
+		entries := s.Entries()
+		if len(entries) > 0 {
+			m := make(map[string]string, len(entries))
+			for _, e := range entries {
+				m[e.Key] = e.Value
+			}
+			c.mapCache = m
+		}
+		c.setFlag(cacheFlagMapSet)
+	}
+	m := c.mapCache
+	c.mapMu.Unlock()
 	return m
 }
 
 // CachedJSON caches only the immutable forward snapshot. A nonempty overlay
-// belongs to the individual RPC and may change between calls.
+// belongs to the individual RPC and may change between calls. On a cold miss,
+// build runs at most once under the JSON cache slot lock and must not
+// recursively invoke CachedJSON/CachedJSONReadOnly or form a cross-slot cycle
+// with CachedAny on the same snapshot.
 func (s *ForwardMetaSnapshot) CachedJSON(uem map[string]string, build func(map[string]string) (string, error)) (string, error) {
 	return s.cachedJSON(uem, build, false)
 }
 
 // CachedJSONReadOnly is CachedJSON for a build callback that only reads the
 // map. When uem is empty it serializes the cached map in place instead of
-// copying it; build must not mutate the map.
+// copying it; build must not mutate the map. On a cold miss, build runs at
+// most once under the JSON cache slot lock and must not recursively invoke
+// CachedJSON/CachedJSONReadOnly or form a cross-slot cycle with CachedAny on
+// the same snapshot.
 func (s *ForwardMetaSnapshot) CachedJSONReadOnly(uem map[string]string, build func(map[string]string) (string, error)) (string, error) {
 	return s.cachedJSON(uem, build, true)
 }
@@ -373,29 +388,30 @@ func (s *ForwardMetaSnapshot) cachedJSON(uem map[string]string, build func(map[s
 	if c == nil {
 		return build(s.Map())
 	}
-	if atomic.LoadUint32(&c.jsonSet) != 0 {
+	if atomic.LoadUint32(&c.flags)&cacheFlagJSONSet != 0 {
 		return c.jsonStr, c.jsonErr
 	}
-	var m map[string]string
-	if readOnly {
-		m = s.CachedMap()
-	} else {
-		m = s.Map()
+	c.jsonMu.Lock()
+	defer c.jsonMu.Unlock()
+	if atomic.LoadUint32(&c.flags)&cacheFlagJSONSet == 0 {
+		var m map[string]string
+		if readOnly {
+			m = s.CachedMap()
+		} else {
+			m = s.Map()
+		}
+		c.jsonStr, c.jsonErr = build(m)
+		c.setFlag(cacheFlagJSONSet)
 	}
-	str, err := build(m)
-	c.mu.Lock()
-	if atomic.LoadUint32(&c.jsonSet) == 0 {
-		c.jsonStr, c.jsonErr = str, err
-		atomic.StoreUint32(&c.jsonSet, 1)
-	}
-	resStr, resErr := c.jsonStr, c.jsonErr
-	c.mu.Unlock()
-	return resStr, resErr
+	return c.jsonStr, c.jsonErr
 }
 
 // CachedAny returns a request-scoped value built by build, caching it on the
 // node so every RPC of the same HTTP request reuses one instance. The caller
-// owns the type of the value; the cache only stores it.
+// owns the type of the value; the cache only stores it. On a cold miss, build
+// runs at most once under the any cache slot lock and must not recursively
+// invoke CachedAny or form a cross-slot cycle with CachedJSON/CachedJSONReadOnly
+// on the same snapshot.
 func (s *ForwardMetaSnapshot) CachedAny(build func() any) any {
 	if s == nil || s.source == nil {
 		return build()
@@ -404,16 +420,14 @@ func (s *ForwardMetaSnapshot) CachedAny(build func() any) any {
 	if c == nil {
 		return build()
 	}
-	if atomic.LoadUint32(&c.anySet) != 0 {
+	if atomic.LoadUint32(&c.flags)&cacheFlagAnySet != 0 {
 		return c.anyCache
 	}
-	val := build()
-	c.mu.Lock()
-	if atomic.LoadUint32(&c.anySet) == 0 {
-		c.anyCache = val
-		atomic.StoreUint32(&c.anySet, 1)
+	c.anyMu.Lock()
+	defer c.anyMu.Unlock()
+	if atomic.LoadUint32(&c.flags)&cacheFlagAnySet == 0 {
+		c.anyCache = build()
+		c.setFlag(cacheFlagAnySet)
 	}
-	res := c.anyCache
-	c.mu.Unlock()
-	return res
+	return c.anyCache
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -454,5 +455,109 @@ func TestForwardMetaSnapshotNestedCallbacksNoDeadlock(t *testing.T) {
 	})
 	if err != nil || j2 != "ro=2" {
 		t.Fatalf("nested CachedJSONReadOnly = %q, %v", j2, err)
+	}
+}
+
+func TestNodeCacheSizeWithin160Bytes(t *testing.T) {
+	if got := unsafe.Sizeof(nodeCache{}); got > 160 {
+		t.Fatalf("sizeof(nodeCache) = %d, want <= 160", got)
+	}
+}
+
+func TestForwardMetaSnapshotConcurrentSingleBuild(t *testing.T) {
+	const workers = 8
+
+	ctx := WithPersistentValue(WithValue(context.Background(), "t1", "v1"), "p1", "pv1")
+	_, snap := SnapshotForward(ctx)
+	if snap == nil {
+		t.Fatal("nil snapshot")
+	}
+
+	var jsonCalls atomic.Int32
+	var jsonROCalls atomic.Int32
+	var anyCalls atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			cm := snap.CachedMap()
+			if len(cm) != 2 {
+				t.Errorf("CachedMap len = %d, want 2", len(cm))
+			}
+			j, err := snap.CachedJSON(nil, func(m map[string]string) (string, error) {
+				jsonCalls.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				return fmt.Sprintf("json=%d", len(m)), nil
+			})
+			if err != nil || j != "json=2" {
+				t.Errorf("CachedJSON = %q, %v", j, err)
+			}
+			av := snap.CachedAny(func() any {
+				anyCalls.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				return "any-ok"
+			})
+			if av != "any-ok" {
+				t.Errorf("CachedAny = %v, want any-ok", av)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := jsonCalls.Load(); got != 1 {
+		t.Fatalf("CachedJSON build calls = %d, want 1", got)
+	}
+	if got := anyCalls.Load(); got != 1 {
+		t.Fatalf("CachedAny build calls = %d, want 1", got)
+	}
+
+	ctxRO := WithPersistentValue(context.Background(), "p1", "pv1")
+	_, snapRO := SnapshotForward(ctxRO)
+	startRO := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startRO
+			j, err := snapRO.CachedJSONReadOnly(nil, func(m map[string]string) (string, error) {
+				jsonROCalls.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				return fmt.Sprintf("ro=%d", len(m)), nil
+			})
+			if err != nil || j != "ro=1" {
+				t.Errorf("CachedJSONReadOnly = %q, %v", j, err)
+			}
+		}()
+	}
+	close(startRO)
+	wg.Wait()
+	if got := jsonROCalls.Load(); got != 1 {
+		t.Fatalf("CachedJSONReadOnly build calls = %d, want 1", got)
+	}
+}
+
+func TestForwardMetaSnapshotBuildPanicReleasesLock(t *testing.T) {
+	ctx := WithPersistentValue(context.Background(), "k", "v")
+	_, snap := SnapshotForward(ctx)
+
+	func() {
+		defer func() { _ = recover() }()
+		snap.CachedAny(func() any { panic("boom-any") })
+	}()
+	if got := snap.CachedAny(func() any { return "recovered-any" }); got != "recovered-any" {
+		t.Fatalf("CachedAny after panic = %v, want recovered-any", got)
+	}
+
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = snap.CachedJSON(nil, func(map[string]string) (string, error) { panic("boom-json") })
+	}()
+	if got, err := snap.CachedJSON(nil, func(m map[string]string) (string, error) {
+		return fmt.Sprintf("recovered=%d", len(m)), nil
+	}); err != nil || got != "recovered=1" {
+		t.Fatalf("CachedJSON after panic = %q, %v", got, err)
 	}
 }
