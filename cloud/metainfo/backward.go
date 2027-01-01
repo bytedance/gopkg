@@ -81,7 +81,7 @@ func (p *bwCtxValue) setMap(kvs map[string]string) {
 // WithBackwardValues returns a new context that allows passing key-value pairs
 // backward with `SetBackwardValue` from any derived context.
 func WithBackwardValues(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(bwCtxKeyRecv).(*bwCtxValue); ok {
+	if hasBackwardStore(ctx.Value(bwCtxKeyRecv)) {
 		return ctx
 	}
 	ctx = context.WithValue(ctx, bwCtxKeyRecv, newBackwardCtxValues())
@@ -91,7 +91,10 @@ func WithBackwardValues(ctx context.Context) context.Context {
 // RecvBackwardValue gets a value associated with the given key that is set by
 // `SetBackwardValue` or `SetBackwardValues`.
 func RecvBackwardValue(ctx context.Context, key string) (val string, ok bool) {
-	if p, exist := ctx.Value(bwCtxKeyRecv).(*bwCtxValue); exist {
+	switch p := ctx.Value(bwCtxKeyRecv).(type) {
+	case *bwCtxValue:
+		val, ok = p.get(key)
+	case *bwInlineCtxValue:
 		val, ok = p.get(key)
 	}
 	return
@@ -99,7 +102,10 @@ func RecvBackwardValue(ctx context.Context, key string) (val string, ok bool) {
 
 // RecvAllBackwardValues is the batched version of RecvBackwardValue.
 func RecvAllBackwardValues(ctx context.Context) (m map[string]string) {
-	if p, ok := ctx.Value(bwCtxKeyRecv).(*bwCtxValue); ok {
+	switch p := ctx.Value(bwCtxKeyRecv).(type) {
+	case *bwCtxValue:
+		return p.getAll()
+	case *bwInlineCtxValue:
 		return p.getAll()
 	}
 	return
@@ -107,7 +113,11 @@ func RecvAllBackwardValues(ctx context.Context) (m map[string]string) {
 
 // SetBackwardValue sets a key value pair into the context.
 func SetBackwardValue(ctx context.Context, key, val string) (ok bool) {
-	if p, ok := ctx.Value(bwCtxKeyRecv).(*bwCtxValue); ok {
+	switch p := ctx.Value(bwCtxKeyRecv).(type) {
+	case *bwCtxValue:
+		p.set(key, val)
+		return true
+	case *bwInlineCtxValue:
 		p.set(key, val)
 		return true
 	}
@@ -117,7 +127,11 @@ func SetBackwardValue(ctx context.Context, key, val string) (ok bool) {
 // SetBackwardValues is the batched version of `SetBackwardValue`.
 func SetBackwardValues(ctx context.Context, kvs ...string) (ok bool) {
 	if l := len(kvs); l > 0 && l%2 == 0 {
-		if p, ok := ctx.Value(bwCtxKeyRecv).(*bwCtxValue); ok {
+		switch p := ctx.Value(bwCtxKeyRecv).(type) {
+		case *bwCtxValue:
+			p.setMany(kvs)
+			return true
+		case *bwInlineCtxValue:
 			p.setMany(kvs)
 			return true
 		}
@@ -128,7 +142,11 @@ func SetBackwardValues(ctx context.Context, kvs ...string) (ok bool) {
 // SetBackwardValuesFromMap is the batched version of `SetBackwardValue`.
 func SetBackwardValuesFromMap(ctx context.Context, kvs map[string]string) (ok bool) {
 	if l := len(kvs); l > 0 {
-		if p, ok := ctx.Value(bwCtxKeyRecv).(*bwCtxValue); ok {
+		switch p := ctx.Value(bwCtxKeyRecv).(type) {
+		case *bwCtxValue:
+			p.setMap(kvs)
+			return true
+		case *bwInlineCtxValue:
 			p.setMap(kvs)
 			return true
 		}
@@ -140,7 +158,7 @@ func SetBackwardValuesFromMap(ctx context.Context, kvs map[string]string) (ok bo
 // pairs set with `SendBackwardValue` or `SendBackwardValues` into any
 // derived context.
 func WithBackwardValuesToSend(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue); ok {
+	if hasBackwardStore(ctx.Value(bwCtxKeySend)) {
 		return ctx
 	}
 	ctx = context.WithValue(ctx, bwCtxKeySend, newBackwardCtxValues())
@@ -152,7 +170,11 @@ func WithBackwardValuesToSend(ctx context.Context) context.Context {
 // Note that the values can not be retrieved with `RecvBackwardValue` from
 // the same context.
 func SendBackwardValue(ctx context.Context, key, val string) (ok bool) {
-	if p, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue); ok {
+	switch p := ctx.Value(bwCtxKeySend).(type) {
+	case *bwCtxValue:
+		p.set(key, val)
+		return true
+	case *bwInlineCtxValue:
 		p.set(key, val)
 		return true
 	}
@@ -162,7 +184,11 @@ func SendBackwardValue(ctx context.Context, key, val string) (ok bool) {
 // SendBackwardValues is the batched version of `SendBackwardValue`.
 func SendBackwardValues(ctx context.Context, kvs ...string) (ok bool) {
 	if l := len(kvs); l > 0 && l%2 == 0 {
-		if p, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue); ok {
+		switch p := ctx.Value(bwCtxKeySend).(type) {
+		case *bwCtxValue:
+			p.setMany(kvs)
+			return true
+		case *bwInlineCtxValue:
 			p.setMany(kvs)
 			return true
 		}
@@ -173,7 +199,11 @@ func SendBackwardValues(ctx context.Context, kvs ...string) (ok bool) {
 // SendBackwardValuesFromMap is the batched version of `SendBackwardValue`.
 func SendBackwardValuesFromMap(ctx context.Context, kvs map[string]string) (ok bool) {
 	if l := len(kvs); l > 0 {
-		if p, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue); ok {
+		switch p := ctx.Value(bwCtxKeySend).(type) {
+		case *bwCtxValue:
+			p.setMap(kvs)
+			return true
+		case *bwInlineCtxValue:
 			p.setMap(kvs)
 			return true
 		}
@@ -184,7 +214,10 @@ func SendBackwardValuesFromMap(ctx context.Context, kvs map[string]string) (ok b
 // GetBackwardValueToSend gets a value associated with the given key that is set by
 // `SendBackwardValue`, `SendBackwardValues` or `SendBackwardValuesFromMap`.
 func GetBackwardValueToSend(ctx context.Context, key string) (val string, ok bool) {
-	if p, exist := ctx.Value(bwCtxKeySend).(*bwCtxValue); exist {
+	switch p := ctx.Value(bwCtxKeySend).(type) {
+	case *bwCtxValue:
+		val, ok = p.get(key)
+	case *bwInlineCtxValue:
 		val, ok = p.get(key)
 	}
 	return
@@ -194,7 +227,10 @@ func GetBackwardValueToSend(ctx context.Context, key string) (val string, ok boo
 // or `SendBackwardValues` from the given context.
 // This function is designed for frameworks, common developers should not use it.
 func AllBackwardValuesToSend(ctx context.Context) (m map[string]string) {
-	if p, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue); ok {
+	switch p := ctx.Value(bwCtxKeySend).(type) {
+	case *bwCtxValue:
+		return p.getAll()
+	case *bwInlineCtxValue:
 		return p.getAll()
 	}
 	return

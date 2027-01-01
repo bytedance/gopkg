@@ -111,30 +111,28 @@ func newBreaker(options Options) (*breaker, error) {
 
 // Succeed records a success and decreases the concurrency counter by one
 func (b *breaker) Succeed() {
-	rwx := b.rw.RLocker()
-	rwx.Lock()
 	switch b.State() {
-	case Open: // do nothing
-		rwx.Unlock()
-	case HalfOpen:
-		rwx.Unlock()
-		b.rw.Lock()
-		// double-check State to prevent executing BreakerStateChangeHandler twice
-		if b.State() == HalfOpen {
-			atomic.AddInt32(&b.halfOpenSuccess, 1)
-			if atomic.LoadInt32(&b.halfOpenSuccess) >= b.options.HalfOpenSuccesses {
-				if b.options.BreakerStateChangeHandler != nil {
-					go b.options.BreakerStateChangeHandler(HalfOpen, Closed, b.metricer)
-				}
-				b.metricer.Reset()
-				atomic.StoreInt32((*int32)(&b.state), int32(Closed))
-			}
-		}
-		b.rw.Unlock()
 	case Closed:
 		b.metricer.Succeed()
-		rwx.Unlock()
+		return
+	case Open:
+		return
 	}
+	b.rw.Lock()
+	// double-check State to prevent executing BreakerStateChangeHandler twice
+	if b.State() == HalfOpen {
+		atomic.AddInt32(&b.halfOpenSuccess, 1)
+		if atomic.LoadInt32(&b.halfOpenSuccess) >= b.options.HalfOpenSuccesses {
+			if b.options.BreakerStateChangeHandler != nil {
+				go b.options.BreakerStateChangeHandler(HalfOpen, Closed, b.metricer)
+			}
+			b.metricer.Reset()
+			atomic.StoreInt32((*int32)(&b.state), int32(Closed))
+		}
+	} else if b.State() == Closed {
+		b.metricer.Succeed()
+	}
+	b.rw.Unlock()
 }
 
 func (b *breaker) error(isTimeout bool, trip TripFunc) {
@@ -207,6 +205,9 @@ func (b *breaker) IsAllowed() bool {
 
 // IsAllowed .
 func (b *breaker) isAllowed() bool {
+	if b.State() == Closed {
+		return true
+	}
 	rwx := b.rw.RLocker()
 	rwx.Lock()
 	switch b.State() {
