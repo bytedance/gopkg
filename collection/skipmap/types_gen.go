@@ -117,13 +117,25 @@ func replaceString(data string) string {
 		lower = "string"
 	)
 
-	// Add `score uint64` field.
+	// Add `score uint64` field and keep hot fields within the first 64B cache line.
 	data = strings.Replace(data,
 		`type int64Node struct {
-	key   int64`,
-		`type int64Node struct {
 	key   int64
-	score uint64`, -1)
+	flags bitflag
+	level uint32
+	value unsafe.Pointer // *interface{}
+	next  optionalArray  // [level]*int64Node
+	mu    sync.Mutex
+}`,
+		`type int64Node struct {
+	score uint64
+	flags bitflag
+	level uint32
+	value unsafe.Pointer // *interface{}
+	key   int64
+	next  optionalArray  // [level]*int64Node
+	mu    sync.Mutex
+}`, -1)
 
 	data = strings.Replace(data,
 		`&int64Node{`,
@@ -162,7 +174,7 @@ func (n *stringNode) cmp(score uint64, key string) int {
 	// Add "score := hash(key)"
 	data = addLineAfter(data, "func (s *Int64Map) findNodeDelete", "score := hash(key)")
 	data = addLineAfter(data, "func (s *Int64Map) findNode", "score := hash(key)")
-	data = addLineAfter(data, "func (s *Int64Map) Load", "score := hash(key)")
+	data = addLineAfter(data, "func (s *Int64Map) loadNode", "score := hash(key)")
 
 	// Update new key "newInt64Node(0"
 	data = strings.Replace(data,

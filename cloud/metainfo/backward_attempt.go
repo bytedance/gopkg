@@ -89,11 +89,12 @@ func (p *bwParent) snapshotLocked() (n int, ks [backwardInlineSlots]string, vs [
 
 type backwardAttempt struct {
 	context.Context
-	parent   bwParent
-	recv     bwInlineCtxValue
-	initialN int
-	initial  [backwardInlineSlots]string
-	overflow map[string]string
+	parent    bwParent
+	recv      bwInlineCtxValue
+	initialN  int
+	initial   [backwardInlineSlots]string
+	overflow  map[string]string
+	published bool
 }
 
 // ForkBackwardValues snapshots the receiver for a single RPC attempt. It
@@ -112,6 +113,7 @@ func ForkBackwardValues(ctx context.Context) context.Context {
 	a := &backwardAttempt{Context: ctx, parent: parent}
 	parent.rlock()
 	n, ks, vs, kvs := parent.snapshotLocked()
+	parent.runlock()
 	if n != 0 {
 		a.initialN, a.initial = n, vs
 		a.recv.n, a.recv.ks, a.recv.vs = n, ks, vs
@@ -123,7 +125,6 @@ func ForkBackwardValues(ctx context.Context) context.Context {
 			a.recv.kvs[k] = v
 		}
 	}
-	parent.runlock()
 	return a
 }
 
@@ -145,6 +146,10 @@ func PublishBackwardValues(ctx context.Context) {
 	child := &a.recv
 	child.Lock()
 	defer child.Unlock()
+	if a.published {
+		return
+	}
+	a.published = true
 	if child.n == 0 && len(child.kvs) == 0 {
 		return
 	}

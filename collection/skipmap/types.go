@@ -30,11 +30,11 @@ type Float32Map struct {
 
 type float32Node struct {
 	key   float32
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*float32Node
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newFloat32Node(key float32, value interface{}, level int) *float32Node {
@@ -81,7 +81,7 @@ func (n *float32Node) equal(key float32) bool {
 	return n.key == key
 }
 
-// NewFloat32 returns an emptyfloat32 skipmap.
+// NewFloat32 returns an empty float32 skipmap.
 func NewFloat32() *Float32Map {
 	h := newFloat32Node(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -145,10 +145,40 @@ func unlockFloat32(preds [maxLevel]*float32Node, highestLevel int) {
 	}
 }
 
+func (s *Float32Map) loadNode(key float32) *float32Node {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*float32Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float32Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*float32Node)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float32Node)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Float32Map) Store(key float32, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*float32Node
+	var (
+		level        int
+		preds, succs [maxLevel]*float32Node
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -161,6 +191,12 @@ func (s *Float32Map) Store(key float32, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -220,21 +256,11 @@ func (s *Float32Map) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Float32Map) Load(key float32) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -309,6 +335,14 @@ func (s *Float32Map) LoadAndDelete(key float32) (value interface{}, loaded bool)
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Float32Map) LoadOrStore(key float32, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Float32Map) loadOrStoreSlow(key float32, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float32Node
@@ -379,6 +413,14 @@ func (s *Float32Map) LoadOrStore(key float32, value interface{}) (actual interfa
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Float32Map) LoadOrStoreLazy(key float32, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Float32Map) loadOrStoreLazySlow(key float32, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float32Node
@@ -542,11 +584,11 @@ type Float32MapDesc struct {
 
 type float32NodeDesc struct {
 	key   float32
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*float32NodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newFloat32NodeDesc(key float32, value interface{}, level int) *float32NodeDesc {
@@ -593,7 +635,7 @@ func (n *float32NodeDesc) equal(key float32) bool {
 	return n.key == key
 }
 
-// NewFloat32Desc returns an emptyfloat32 skipmap.
+// NewFloat32Desc returns an empty float32 skipmap.
 func NewFloat32Desc() *Float32MapDesc {
 	h := newFloat32NodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -657,10 +699,40 @@ func unlockFloat32Desc(preds [maxLevel]*float32NodeDesc, highestLevel int) {
 	}
 }
 
+func (s *Float32MapDesc) loadNode(key float32) *float32NodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*float32NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float32NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*float32NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float32NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Float32MapDesc) Store(key float32, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*float32NodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*float32NodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -673,6 +745,12 @@ func (s *Float32MapDesc) Store(key float32, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -732,21 +810,11 @@ func (s *Float32MapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Float32MapDesc) Load(key float32) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -821,6 +889,14 @@ func (s *Float32MapDesc) LoadAndDelete(key float32) (value interface{}, loaded b
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Float32MapDesc) LoadOrStore(key float32, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Float32MapDesc) loadOrStoreSlow(key float32, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float32NodeDesc
@@ -891,6 +967,14 @@ func (s *Float32MapDesc) LoadOrStore(key float32, value interface{}) (actual int
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Float32MapDesc) LoadOrStoreLazy(key float32, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Float32MapDesc) loadOrStoreLazySlow(key float32, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float32NodeDesc
@@ -1054,11 +1138,11 @@ type Float64Map struct {
 
 type float64Node struct {
 	key   float64
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*float64Node
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newFloat64Node(key float64, value interface{}, level int) *float64Node {
@@ -1105,7 +1189,7 @@ func (n *float64Node) equal(key float64) bool {
 	return n.key == key
 }
 
-// NewFloat64 returns an emptyfloat64 skipmap.
+// NewFloat64 returns an empty float64 skipmap.
 func NewFloat64() *Float64Map {
 	h := newFloat64Node(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -1169,10 +1253,40 @@ func unlockFloat64(preds [maxLevel]*float64Node, highestLevel int) {
 	}
 }
 
+func (s *Float64Map) loadNode(key float64) *float64Node {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*float64Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float64Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*float64Node)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float64Node)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Float64Map) Store(key float64, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*float64Node
+	var (
+		level        int
+		preds, succs [maxLevel]*float64Node
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -1185,6 +1299,12 @@ func (s *Float64Map) Store(key float64, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -1244,21 +1364,11 @@ func (s *Float64Map) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Float64Map) Load(key float64) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -1333,6 +1443,14 @@ func (s *Float64Map) LoadAndDelete(key float64) (value interface{}, loaded bool)
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Float64Map) LoadOrStore(key float64, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Float64Map) loadOrStoreSlow(key float64, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float64Node
@@ -1403,6 +1521,14 @@ func (s *Float64Map) LoadOrStore(key float64, value interface{}) (actual interfa
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Float64Map) LoadOrStoreLazy(key float64, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Float64Map) loadOrStoreLazySlow(key float64, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float64Node
@@ -1566,11 +1692,11 @@ type Float64MapDesc struct {
 
 type float64NodeDesc struct {
 	key   float64
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*float64NodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newFloat64NodeDesc(key float64, value interface{}, level int) *float64NodeDesc {
@@ -1617,7 +1743,7 @@ func (n *float64NodeDesc) equal(key float64) bool {
 	return n.key == key
 }
 
-// NewFloat64Desc returns an emptyfloat64 skipmap.
+// NewFloat64Desc returns an empty float64 skipmap.
 func NewFloat64Desc() *Float64MapDesc {
 	h := newFloat64NodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -1681,10 +1807,40 @@ func unlockFloat64Desc(preds [maxLevel]*float64NodeDesc, highestLevel int) {
 	}
 }
 
+func (s *Float64MapDesc) loadNode(key float64) *float64NodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*float64NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float64NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*float64NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*float64NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Float64MapDesc) Store(key float64, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*float64NodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*float64NodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -1697,6 +1853,12 @@ func (s *Float64MapDesc) Store(key float64, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -1756,21 +1918,11 @@ func (s *Float64MapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Float64MapDesc) Load(key float64) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -1845,6 +1997,14 @@ func (s *Float64MapDesc) LoadAndDelete(key float64) (value interface{}, loaded b
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Float64MapDesc) LoadOrStore(key float64, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Float64MapDesc) loadOrStoreSlow(key float64, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float64NodeDesc
@@ -1915,6 +2075,14 @@ func (s *Float64MapDesc) LoadOrStore(key float64, value interface{}) (actual int
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Float64MapDesc) LoadOrStoreLazy(key float64, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Float64MapDesc) loadOrStoreLazySlow(key float64, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*float64NodeDesc
@@ -2078,11 +2246,11 @@ type Int32Map struct {
 
 type int32Node struct {
 	key   int32
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*int32Node
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newInt32Node(key int32, value interface{}, level int) *int32Node {
@@ -2129,7 +2297,7 @@ func (n *int32Node) equal(key int32) bool {
 	return n.key == key
 }
 
-// NewInt32 returns an emptyint32 skipmap.
+// NewInt32 returns an empty int32 skipmap.
 func NewInt32() *Int32Map {
 	h := newInt32Node(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -2193,10 +2361,40 @@ func unlockInt32(preds [maxLevel]*int32Node, highestLevel int) {
 	}
 }
 
+func (s *Int32Map) loadNode(key int32) *int32Node {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*int32Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int32Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*int32Node)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int32Node)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Int32Map) Store(key int32, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*int32Node
+	var (
+		level        int
+		preds, succs [maxLevel]*int32Node
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -2209,6 +2407,12 @@ func (s *Int32Map) Store(key int32, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -2268,21 +2472,11 @@ func (s *Int32Map) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Int32Map) Load(key int32) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -2357,6 +2551,14 @@ func (s *Int32Map) LoadAndDelete(key int32) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Int32Map) LoadOrStore(key int32, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Int32Map) loadOrStoreSlow(key int32, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int32Node
@@ -2427,6 +2629,14 @@ func (s *Int32Map) LoadOrStore(key int32, value interface{}) (actual interface{}
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Int32Map) LoadOrStoreLazy(key int32, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Int32Map) loadOrStoreLazySlow(key int32, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int32Node
@@ -2590,11 +2800,11 @@ type Int32MapDesc struct {
 
 type int32NodeDesc struct {
 	key   int32
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*int32NodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newInt32NodeDesc(key int32, value interface{}, level int) *int32NodeDesc {
@@ -2641,7 +2851,7 @@ func (n *int32NodeDesc) equal(key int32) bool {
 	return n.key == key
 }
 
-// NewInt32Desc returns an emptyint32 skipmap.
+// NewInt32Desc returns an empty int32 skipmap.
 func NewInt32Desc() *Int32MapDesc {
 	h := newInt32NodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -2705,10 +2915,40 @@ func unlockInt32Desc(preds [maxLevel]*int32NodeDesc, highestLevel int) {
 	}
 }
 
+func (s *Int32MapDesc) loadNode(key int32) *int32NodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*int32NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int32NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*int32NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int32NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Int32MapDesc) Store(key int32, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*int32NodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*int32NodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -2721,6 +2961,12 @@ func (s *Int32MapDesc) Store(key int32, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -2780,21 +3026,11 @@ func (s *Int32MapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Int32MapDesc) Load(key int32) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -2869,6 +3105,14 @@ func (s *Int32MapDesc) LoadAndDelete(key int32) (value interface{}, loaded bool)
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Int32MapDesc) LoadOrStore(key int32, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Int32MapDesc) loadOrStoreSlow(key int32, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int32NodeDesc
@@ -2939,6 +3183,14 @@ func (s *Int32MapDesc) LoadOrStore(key int32, value interface{}) (actual interfa
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Int32MapDesc) LoadOrStoreLazy(key int32, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Int32MapDesc) loadOrStoreLazySlow(key int32, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int32NodeDesc
@@ -3102,11 +3354,11 @@ type Int16Map struct {
 
 type int16Node struct {
 	key   int16
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*int16Node
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newInt16Node(key int16, value interface{}, level int) *int16Node {
@@ -3153,7 +3405,7 @@ func (n *int16Node) equal(key int16) bool {
 	return n.key == key
 }
 
-// NewInt16 returns an emptyint16 skipmap.
+// NewInt16 returns an empty int16 skipmap.
 func NewInt16() *Int16Map {
 	h := newInt16Node(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -3217,10 +3469,40 @@ func unlockInt16(preds [maxLevel]*int16Node, highestLevel int) {
 	}
 }
 
+func (s *Int16Map) loadNode(key int16) *int16Node {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*int16Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int16Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*int16Node)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int16Node)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Int16Map) Store(key int16, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*int16Node
+	var (
+		level        int
+		preds, succs [maxLevel]*int16Node
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -3233,6 +3515,12 @@ func (s *Int16Map) Store(key int16, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -3292,21 +3580,11 @@ func (s *Int16Map) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Int16Map) Load(key int16) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -3381,6 +3659,14 @@ func (s *Int16Map) LoadAndDelete(key int16) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Int16Map) LoadOrStore(key int16, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Int16Map) loadOrStoreSlow(key int16, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int16Node
@@ -3451,6 +3737,14 @@ func (s *Int16Map) LoadOrStore(key int16, value interface{}) (actual interface{}
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Int16Map) LoadOrStoreLazy(key int16, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Int16Map) loadOrStoreLazySlow(key int16, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int16Node
@@ -3614,11 +3908,11 @@ type Int16MapDesc struct {
 
 type int16NodeDesc struct {
 	key   int16
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*int16NodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newInt16NodeDesc(key int16, value interface{}, level int) *int16NodeDesc {
@@ -3665,7 +3959,7 @@ func (n *int16NodeDesc) equal(key int16) bool {
 	return n.key == key
 }
 
-// NewInt16Desc returns an emptyint16 skipmap.
+// NewInt16Desc returns an empty int16 skipmap.
 func NewInt16Desc() *Int16MapDesc {
 	h := newInt16NodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -3729,10 +4023,40 @@ func unlockInt16Desc(preds [maxLevel]*int16NodeDesc, highestLevel int) {
 	}
 }
 
+func (s *Int16MapDesc) loadNode(key int16) *int16NodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*int16NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int16NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*int16NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*int16NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Int16MapDesc) Store(key int16, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*int16NodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*int16NodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -3745,6 +4069,12 @@ func (s *Int16MapDesc) Store(key int16, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -3804,21 +4134,11 @@ func (s *Int16MapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Int16MapDesc) Load(key int16) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -3893,6 +4213,14 @@ func (s *Int16MapDesc) LoadAndDelete(key int16) (value interface{}, loaded bool)
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Int16MapDesc) LoadOrStore(key int16, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Int16MapDesc) loadOrStoreSlow(key int16, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int16NodeDesc
@@ -3963,6 +4291,14 @@ func (s *Int16MapDesc) LoadOrStore(key int16, value interface{}) (actual interfa
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Int16MapDesc) LoadOrStoreLazy(key int16, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Int16MapDesc) loadOrStoreLazySlow(key int16, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*int16NodeDesc
@@ -4126,11 +4462,11 @@ type IntMap struct {
 
 type intNode struct {
 	key   int
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*intNode
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newIntNode(key int, value interface{}, level int) *intNode {
@@ -4177,7 +4513,7 @@ func (n *intNode) equal(key int) bool {
 	return n.key == key
 }
 
-// NewInt returns an emptyint skipmap.
+// NewInt returns an empty int skipmap.
 func NewInt() *IntMap {
 	h := newIntNode(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -4241,10 +4577,40 @@ func unlockInt(preds [maxLevel]*intNode, highestLevel int) {
 	}
 }
 
+func (s *IntMap) loadNode(key int) *intNode {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*intNode)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*intNode)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*intNode)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*intNode)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *IntMap) Store(key int, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*intNode
+	var (
+		level        int
+		preds, succs [maxLevel]*intNode
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -4257,6 +4623,12 @@ func (s *IntMap) Store(key int, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -4316,21 +4688,11 @@ func (s *IntMap) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *IntMap) Load(key int) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -4405,6 +4767,14 @@ func (s *IntMap) LoadAndDelete(key int) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *IntMap) LoadOrStore(key int, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *IntMap) loadOrStoreSlow(key int, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*intNode
@@ -4475,6 +4845,14 @@ func (s *IntMap) LoadOrStore(key int, value interface{}) (actual interface{}, lo
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *IntMap) LoadOrStoreLazy(key int, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *IntMap) loadOrStoreLazySlow(key int, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*intNode
@@ -4638,11 +5016,11 @@ type IntMapDesc struct {
 
 type intNodeDesc struct {
 	key   int
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*intNodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newIntNodeDesc(key int, value interface{}, level int) *intNodeDesc {
@@ -4689,7 +5067,7 @@ func (n *intNodeDesc) equal(key int) bool {
 	return n.key == key
 }
 
-// NewIntDesc returns an emptyint skipmap.
+// NewIntDesc returns an empty int skipmap.
 func NewIntDesc() *IntMapDesc {
 	h := newIntNodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -4753,10 +5131,40 @@ func unlockIntDesc(preds [maxLevel]*intNodeDesc, highestLevel int) {
 	}
 }
 
+func (s *IntMapDesc) loadNode(key int) *intNodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*intNodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*intNodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*intNodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*intNodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *IntMapDesc) Store(key int, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*intNodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*intNodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -4769,6 +5177,12 @@ func (s *IntMapDesc) Store(key int, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -4828,21 +5242,11 @@ func (s *IntMapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *IntMapDesc) Load(key int) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -4917,6 +5321,14 @@ func (s *IntMapDesc) LoadAndDelete(key int) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *IntMapDesc) LoadOrStore(key int, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *IntMapDesc) loadOrStoreSlow(key int, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*intNodeDesc
@@ -4987,6 +5399,14 @@ func (s *IntMapDesc) LoadOrStore(key int, value interface{}) (actual interface{}
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *IntMapDesc) LoadOrStoreLazy(key int, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *IntMapDesc) loadOrStoreLazySlow(key int, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*intNodeDesc
@@ -5150,11 +5570,11 @@ type Uint64Map struct {
 
 type uint64Node struct {
 	key   uint64
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uint64Node
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUuint64Node(key uint64, value interface{}, level int) *uint64Node {
@@ -5201,7 +5621,7 @@ func (n *uint64Node) equal(key uint64) bool {
 	return n.key == key
 }
 
-// NewUint64 returns an emptyuint64 skipmap.
+// NewUint64 returns an empty uint64 skipmap.
 func NewUint64() *Uint64Map {
 	h := newUuint64Node(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -5265,10 +5685,40 @@ func unlockUint64(preds [maxLevel]*uint64Node, highestLevel int) {
 	}
 }
 
+func (s *Uint64Map) loadNode(key uint64) *uint64Node {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uint64Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint64Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uint64Node)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint64Node)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Uint64Map) Store(key uint64, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uint64Node
+	var (
+		level        int
+		preds, succs [maxLevel]*uint64Node
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -5281,6 +5731,12 @@ func (s *Uint64Map) Store(key uint64, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -5340,21 +5796,11 @@ func (s *Uint64Map) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Uint64Map) Load(key uint64) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -5429,6 +5875,14 @@ func (s *Uint64Map) LoadAndDelete(key uint64) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Uint64Map) LoadOrStore(key uint64, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Uint64Map) loadOrStoreSlow(key uint64, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint64Node
@@ -5499,6 +5953,14 @@ func (s *Uint64Map) LoadOrStore(key uint64, value interface{}) (actual interface
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Uint64Map) LoadOrStoreLazy(key uint64, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Uint64Map) loadOrStoreLazySlow(key uint64, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint64Node
@@ -5662,11 +6124,11 @@ type Uint64MapDesc struct {
 
 type uint64NodeDesc struct {
 	key   uint64
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uint64NodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUuint64NodeDescDesc(key uint64, value interface{}, level int) *uint64NodeDesc {
@@ -5713,7 +6175,7 @@ func (n *uint64NodeDesc) equal(key uint64) bool {
 	return n.key == key
 }
 
-// NewUint64Desc returns an emptyuint64 skipmap.
+// NewUint64Desc returns an empty uint64 skipmap.
 func NewUint64Desc() *Uint64MapDesc {
 	h := newUuint64NodeDescDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -5777,10 +6239,40 @@ func unlockUint64Desc(preds [maxLevel]*uint64NodeDesc, highestLevel int) {
 	}
 }
 
+func (s *Uint64MapDesc) loadNode(key uint64) *uint64NodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uint64NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint64NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uint64NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint64NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Uint64MapDesc) Store(key uint64, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uint64NodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*uint64NodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -5793,6 +6285,12 @@ func (s *Uint64MapDesc) Store(key uint64, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -5852,21 +6350,11 @@ func (s *Uint64MapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Uint64MapDesc) Load(key uint64) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -5941,6 +6429,14 @@ func (s *Uint64MapDesc) LoadAndDelete(key uint64) (value interface{}, loaded boo
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Uint64MapDesc) LoadOrStore(key uint64, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Uint64MapDesc) loadOrStoreSlow(key uint64, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint64NodeDesc
@@ -6011,6 +6507,14 @@ func (s *Uint64MapDesc) LoadOrStore(key uint64, value interface{}) (actual inter
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Uint64MapDesc) LoadOrStoreLazy(key uint64, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Uint64MapDesc) loadOrStoreLazySlow(key uint64, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint64NodeDesc
@@ -6174,11 +6678,11 @@ type Uint32Map struct {
 
 type uint32Node struct {
 	key   uint32
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uint32Node
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUint32Node(key uint32, value interface{}, level int) *uint32Node {
@@ -6225,7 +6729,7 @@ func (n *uint32Node) equal(key uint32) bool {
 	return n.key == key
 }
 
-// NewUint32 returns an emptyuint32 skipmap.
+// NewUint32 returns an empty uint32 skipmap.
 func NewUint32() *Uint32Map {
 	h := newUint32Node(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -6289,10 +6793,40 @@ func unlockUint32(preds [maxLevel]*uint32Node, highestLevel int) {
 	}
 }
 
+func (s *Uint32Map) loadNode(key uint32) *uint32Node {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uint32Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint32Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uint32Node)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint32Node)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Uint32Map) Store(key uint32, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uint32Node
+	var (
+		level        int
+		preds, succs [maxLevel]*uint32Node
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -6305,6 +6839,12 @@ func (s *Uint32Map) Store(key uint32, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -6364,21 +6904,11 @@ func (s *Uint32Map) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Uint32Map) Load(key uint32) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -6453,6 +6983,14 @@ func (s *Uint32Map) LoadAndDelete(key uint32) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Uint32Map) LoadOrStore(key uint32, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Uint32Map) loadOrStoreSlow(key uint32, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint32Node
@@ -6523,6 +7061,14 @@ func (s *Uint32Map) LoadOrStore(key uint32, value interface{}) (actual interface
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Uint32Map) LoadOrStoreLazy(key uint32, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Uint32Map) loadOrStoreLazySlow(key uint32, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint32Node
@@ -6686,11 +7232,11 @@ type Uint32MapDesc struct {
 
 type uint32NodeDesc struct {
 	key   uint32
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uint32NodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUint32NodeDesc(key uint32, value interface{}, level int) *uint32NodeDesc {
@@ -6737,7 +7283,7 @@ func (n *uint32NodeDesc) equal(key uint32) bool {
 	return n.key == key
 }
 
-// NewUint32Desc returns an emptyuint32 skipmap.
+// NewUint32Desc returns an empty uint32 skipmap.
 func NewUint32Desc() *Uint32MapDesc {
 	h := newUint32NodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -6801,10 +7347,40 @@ func unlockUint32Desc(preds [maxLevel]*uint32NodeDesc, highestLevel int) {
 	}
 }
 
+func (s *Uint32MapDesc) loadNode(key uint32) *uint32NodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uint32NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint32NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uint32NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint32NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Uint32MapDesc) Store(key uint32, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uint32NodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*uint32NodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -6817,6 +7393,12 @@ func (s *Uint32MapDesc) Store(key uint32, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -6876,21 +7458,11 @@ func (s *Uint32MapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Uint32MapDesc) Load(key uint32) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -6965,6 +7537,14 @@ func (s *Uint32MapDesc) LoadAndDelete(key uint32) (value interface{}, loaded boo
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Uint32MapDesc) LoadOrStore(key uint32, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Uint32MapDesc) loadOrStoreSlow(key uint32, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint32NodeDesc
@@ -7035,6 +7615,14 @@ func (s *Uint32MapDesc) LoadOrStore(key uint32, value interface{}) (actual inter
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Uint32MapDesc) LoadOrStoreLazy(key uint32, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Uint32MapDesc) loadOrStoreLazySlow(key uint32, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint32NodeDesc
@@ -7198,11 +7786,11 @@ type Uint16Map struct {
 
 type uint16Node struct {
 	key   uint16
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uint16Node
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUint16Node(key uint16, value interface{}, level int) *uint16Node {
@@ -7249,7 +7837,7 @@ func (n *uint16Node) equal(key uint16) bool {
 	return n.key == key
 }
 
-// NewUint16 returns an emptyuint16 skipmap.
+// NewUint16 returns an empty uint16 skipmap.
 func NewUint16() *Uint16Map {
 	h := newUint16Node(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -7313,10 +7901,40 @@ func unlockUint16(preds [maxLevel]*uint16Node, highestLevel int) {
 	}
 }
 
+func (s *Uint16Map) loadNode(key uint16) *uint16Node {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uint16Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint16Node)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uint16Node)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint16Node)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Uint16Map) Store(key uint16, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uint16Node
+	var (
+		level        int
+		preds, succs [maxLevel]*uint16Node
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -7329,6 +7947,12 @@ func (s *Uint16Map) Store(key uint16, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -7388,21 +8012,11 @@ func (s *Uint16Map) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Uint16Map) Load(key uint16) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -7477,6 +8091,14 @@ func (s *Uint16Map) LoadAndDelete(key uint16) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Uint16Map) LoadOrStore(key uint16, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Uint16Map) loadOrStoreSlow(key uint16, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint16Node
@@ -7547,6 +8169,14 @@ func (s *Uint16Map) LoadOrStore(key uint16, value interface{}) (actual interface
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Uint16Map) LoadOrStoreLazy(key uint16, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Uint16Map) loadOrStoreLazySlow(key uint16, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint16Node
@@ -7710,11 +8340,11 @@ type Uint16MapDesc struct {
 
 type uint16NodeDesc struct {
 	key   uint16
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uint16NodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUint16NodeDesc(key uint16, value interface{}, level int) *uint16NodeDesc {
@@ -7761,7 +8391,7 @@ func (n *uint16NodeDesc) equal(key uint16) bool {
 	return n.key == key
 }
 
-// NewUint16Desc returns an emptyuint16 skipmap.
+// NewUint16Desc returns an empty uint16 skipmap.
 func NewUint16Desc() *Uint16MapDesc {
 	h := newUint16NodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -7825,10 +8455,40 @@ func unlockUint16Desc(preds [maxLevel]*uint16NodeDesc, highestLevel int) {
 	}
 }
 
+func (s *Uint16MapDesc) loadNode(key uint16) *uint16NodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uint16NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint16NodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uint16NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uint16NodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *Uint16MapDesc) Store(key uint16, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uint16NodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*uint16NodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -7841,6 +8501,12 @@ func (s *Uint16MapDesc) Store(key uint16, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -7900,21 +8566,11 @@ func (s *Uint16MapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *Uint16MapDesc) Load(key uint16) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -7989,6 +8645,14 @@ func (s *Uint16MapDesc) LoadAndDelete(key uint16) (value interface{}, loaded boo
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *Uint16MapDesc) LoadOrStore(key uint16, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *Uint16MapDesc) loadOrStoreSlow(key uint16, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint16NodeDesc
@@ -8059,6 +8723,14 @@ func (s *Uint16MapDesc) LoadOrStore(key uint16, value interface{}) (actual inter
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *Uint16MapDesc) LoadOrStoreLazy(key uint16, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *Uint16MapDesc) loadOrStoreLazySlow(key uint16, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uint16NodeDesc
@@ -8222,11 +8894,11 @@ type UintMap struct {
 
 type uintNode struct {
 	key   uint
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uintNode
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUintNode(key uint, value interface{}, level int) *uintNode {
@@ -8273,7 +8945,7 @@ func (n *uintNode) equal(key uint) bool {
 	return n.key == key
 }
 
-// NewUint returns an emptyuint skipmap.
+// NewUint returns an empty uint skipmap.
 func NewUint() *UintMap {
 	h := newUintNode(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -8337,10 +9009,40 @@ func unlockUint(preds [maxLevel]*uintNode, highestLevel int) {
 	}
 }
 
+func (s *UintMap) loadNode(key uint) *uintNode {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uintNode)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uintNode)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uintNode)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uintNode)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *UintMap) Store(key uint, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uintNode
+	var (
+		level        int
+		preds, succs [maxLevel]*uintNode
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -8353,6 +9055,12 @@ func (s *UintMap) Store(key uint, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -8412,21 +9120,11 @@ func (s *UintMap) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *UintMap) Load(key uint) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -8501,6 +9199,14 @@ func (s *UintMap) LoadAndDelete(key uint) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *UintMap) LoadOrStore(key uint, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *UintMap) loadOrStoreSlow(key uint, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uintNode
@@ -8571,6 +9277,14 @@ func (s *UintMap) LoadOrStore(key uint, value interface{}) (actual interface{}, 
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *UintMap) LoadOrStoreLazy(key uint, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *UintMap) loadOrStoreLazySlow(key uint, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uintNode
@@ -8734,11 +9448,11 @@ type UintMapDesc struct {
 
 type uintNodeDesc struct {
 	key   uint
+	flags bitflag
+	level uint32
 	value unsafe.Pointer // *interface{}
 	next  optionalArray  // [level]*uintNodeDesc
 	mu    sync.Mutex
-	flags bitflag
-	level uint32
 }
 
 func newUintNodeDesc(key uint, value interface{}, level int) *uintNodeDesc {
@@ -8785,7 +9499,7 @@ func (n *uintNodeDesc) equal(key uint) bool {
 	return n.key == key
 }
 
-// NewUintDesc returns an emptyuint skipmap.
+// NewUintDesc returns an empty uint skipmap.
 func NewUintDesc() *UintMapDesc {
 	h := newUintNodeDesc(0, "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -8849,10 +9563,40 @@ func unlockUintDesc(preds [maxLevel]*uintNodeDesc, highestLevel int) {
 	}
 }
 
+func (s *UintMapDesc) loadNode(key uint) *uintNodeDesc {
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*uintNodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uintNodeDesc)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*uintNodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.lessthan(key) {
+			x = nex
+			nex = (*uintNodeDesc)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.equal(key) {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *UintMapDesc) Store(key uint, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*uintNodeDesc
+	var (
+		level        int
+		preds, succs [maxLevel]*uintNodeDesc
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -8865,6 +9609,12 @@ func (s *UintMapDesc) Store(key uint, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -8924,21 +9674,11 @@ func (s *UintMapDesc) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *UintMapDesc) Load(key uint) (value interface{}, ok bool) {
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.lessthan(key) {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.equal(key) {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -9013,6 +9753,14 @@ func (s *UintMapDesc) LoadAndDelete(key uint) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *UintMapDesc) LoadOrStore(key uint, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *UintMapDesc) loadOrStoreSlow(key uint, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uintNodeDesc
@@ -9083,6 +9831,14 @@ func (s *UintMapDesc) LoadOrStore(key uint, value interface{}) (actual interface
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *UintMapDesc) LoadOrStoreLazy(key uint, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *UintMapDesc) loadOrStoreLazySlow(key uint, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*uintNodeDesc
@@ -9245,13 +10001,13 @@ type StringMap struct {
 }
 
 type stringNode struct {
-	key   string
 	score uint64
-	value unsafe.Pointer // *interface{}
-	next  optionalArray  // [level]*stringNode
-	mu    sync.Mutex
 	flags bitflag
 	level uint32
+	value unsafe.Pointer // *interface{}
+	key   string
+	next  optionalArray // [level]*stringNode
+	mu    sync.Mutex
 }
 
 func newStringNode(key string, value interface{}, level int) *stringNode {
@@ -9291,7 +10047,7 @@ func (n *stringNode) atomicStoreNext(i int, node *stringNode) {
 	n.next.atomicStore(i, unsafe.Pointer(node))
 }
 
-// NewString returns an emptyint64 skipmap.
+// NewString returns an empty int64 skipmap.
 func NewString() *StringMap {
 	h := newStringNode("", "", maxLevel)
 	h.flags.SetTrue(fullyLinked)
@@ -9357,10 +10113,41 @@ func unlockString(preds [maxLevel]*stringNode, highestLevel int) {
 	}
 }
 
+func (s *StringMap) loadNode(key string) *stringNode {
+	score := hash(key)
+	x := s.header
+	hl := int(atomic.LoadInt64(&s.highestLevel)) - 1
+	i := hl
+	for ; i >= op1; i-- {
+		nex := (*stringNode)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		for nex != nil && nex.cmp(score, key) < 0 {
+			x = nex
+			nex = (*stringNode)(atomic.LoadPointer(&x.next.extra[i-op1]))
+		}
+		if nex != nil && nex.cmp(score, key) == 0 {
+			return nex
+		}
+	}
+	for ; i >= 0; i-- {
+		nex := (*stringNode)(atomic.LoadPointer(&x.next.base[i]))
+		for nex != nil && nex.cmp(score, key) < 0 {
+			x = nex
+			nex = (*stringNode)(atomic.LoadPointer(&x.next.base[i]))
+		}
+		if nex != nil && nex.cmp(score, key) == 0 {
+			return nex
+		}
+	}
+	return nil
+}
+
 // Store sets the value for a key.
 func (s *StringMap) Store(key string, value interface{}) {
-	level := s.randomlevel()
-	var preds, succs [maxLevel]*stringNode
+	var (
+		level        int
+		preds, succs [maxLevel]*stringNode
+		hl           = int(atomic.LoadInt64(&s.highestLevel))
+	)
 	for {
 		nodeFound := s.findNode(key, &preds, &succs)
 		if nodeFound != nil { // indicating the key is already in the skip-list
@@ -9373,6 +10160,12 @@ func (s *StringMap) Store(key string, value interface{}) {
 			// If the node is marked, represents some other goroutines is in the process of deleting this node,
 			// we need to add this node in next loop.
 			continue
+		}
+		if level == 0 {
+			level = s.randomlevel()
+			if level > hl {
+				continue
+			}
 		}
 
 		// Add this node into skip list.
@@ -9432,22 +10225,11 @@ func (s *StringMap) randomlevel() int {
 // value is present.
 // The ok result indicates whether value was found in the map.
 func (s *StringMap) Load(key string) (value interface{}, ok bool) {
-	score := hash(key)
-	x := s.header
-	for i := int(atomic.LoadInt64(&s.highestLevel)) - 1; i >= 0; i-- {
-		nex := x.atomicLoadNext(i)
-		for nex != nil && nex.cmp(score, key) < 0 {
-			x = nex
-			nex = x.atomicLoadNext(i)
+	if nex := s.loadNode(key); nex != nil {
+		if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
+			return nex.loadVal(), true
 		}
-
-		// Check if the key already in the skip list.
-		if nex != nil && nex.cmp(score, key) == 0 {
-			if nex.flags.MGet(fullyLinked|marked, fullyLinked) {
-				return nex.loadVal(), true
-			}
-			return nil, false
-		}
+		return nil, false
 	}
 	return nil, false
 }
@@ -9522,6 +10304,14 @@ func (s *StringMap) LoadAndDelete(key string) (value interface{}, loaded bool) {
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from Store)
 func (s *StringMap) LoadOrStore(key string, value interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreSlow(key, value)
+}
+
+//go:noinline
+func (s *StringMap) loadOrStoreSlow(key string, value interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*stringNode
@@ -9592,6 +10382,14 @@ func (s *StringMap) LoadOrStore(key string, value interface{}) (actual interface
 // The loaded result is true if the value was loaded, false if stored.
 // (Modified from LoadOrStore)
 func (s *StringMap) LoadOrStoreLazy(key string, f func() interface{}) (actual interface{}, loaded bool) {
+	if nodeFound := s.loadNode(key); nodeFound != nil && nodeFound.flags.MGet(fullyLinked|marked, fullyLinked) {
+		return nodeFound.loadVal(), true
+	}
+	return s.loadOrStoreLazySlow(key, f)
+}
+
+//go:noinline
+func (s *StringMap) loadOrStoreLazySlow(key string, f func() interface{}) (actual interface{}, loaded bool) {
 	var (
 		level        int
 		preds, succs [maxLevel]*stringNode

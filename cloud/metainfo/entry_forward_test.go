@@ -95,6 +95,74 @@ func TestEntryPartitionAndForward(t *testing.T) {
 	}
 }
 
+func TestUnwrapFrameworkAndBackwardSendHelpers(t *testing.T) {
+	parent := context.WithValue(context.Background(), testForwardParentKey{}, "root")
+
+	// TransferForwardWithString without transient/stale entries returns *stringValueContext.
+	sv := TransferForwardWithString(parent, "method", "Get")
+	if _, ok := sv.(*stringValueContext); !ok {
+		t.Fatalf("expected *stringValueContext, got %T", sv)
+	}
+	if sv.Value("method") != "Get" || sv.Value(testForwardParentKey{}) != "root" {
+		t.Fatalf("stringValueContext lookup mismatch: method=%v parent=%v", sv.Value("method"), sv.Value(testForwardParentKey{}))
+	}
+	if next, ok := UnwrapFrameworkContext(sv, "other"); ok || next != sv {
+		t.Fatalf("expected mismatch key not to unwrap *stringValueContext")
+	}
+	if next, ok := UnwrapFrameworkContext(sv, "method"); !ok || next != parent {
+		t.Fatalf("expected match key to unwrap *stringValueContext: ok=%v next=%v", ok, next)
+	}
+
+	// Persistent-only node also uses *stringValueContext.
+	persistCtx := SetServerMetaInfoFromEntries(parent, []Entry{{Key: "p", Value: "pv", Category: CategoryPersistent}})
+	svPersist := TransferForwardWithString(persistCtx, "method", "Set")
+	if _, ok := svPersist.(*stringValueContext); !ok {
+		t.Fatalf("expected *stringValueContext for persistent-only node, got %T", svPersist)
+	}
+	if next, ok := UnwrapFrameworkContext(svPersist, "method"); !ok || next != persistCtx {
+		t.Fatalf("expected match key to unwrap persistent *stringValueContext")
+	}
+
+	// serverEntryContext unwraps unconditionally.
+	if next, ok := UnwrapFrameworkContext(persistCtx, "anything"); !ok || next != parent {
+		t.Fatalf("expected *serverEntryContext to unwrap: ok=%v next=%v", ok, next)
+	}
+
+	// forwardStringContext unwraps only on expected key match.
+	transCtx := SetServerMetaInfoFromEntries(parent, []Entry{{Key: "t", Value: "tv", Category: CategoryTransient}})
+	fv := TransferForwardWithString(transCtx, "method", "Fwd")
+	if _, ok := fv.(*forwardStringContext); !ok {
+		t.Fatalf("expected *forwardStringContext, got %T", fv)
+	}
+	if next, ok := UnwrapFrameworkContext(fv, "other"); ok || next != fv {
+		t.Fatalf("expected mismatch key not to unwrap *forwardStringContext")
+	}
+	if next, ok := UnwrapFrameworkContext(fv, "method"); !ok || next != transCtx {
+		t.Fatalf("expected match key to unwrap *forwardStringContext: ok=%v next=%v", ok, next)
+	}
+
+	// BackwardSend helpers.
+	if !IsBackwardSendContextKey(bwCtxKeySend) {
+		t.Fatal("IsBackwardSendContextKey(bwCtxKeySend) = false, want true")
+	}
+	if IsBackwardSendContextKey(bwCtxKeyRecv) || IsBackwardSendContextKey(ctxKey) {
+		t.Fatal("IsBackwardSendContextKey returned true for non-send key")
+	}
+	if v := BackwardSendValue(context.Background()); v != nil {
+		t.Fatalf("BackwardSendValue(Background) = %#v, want nil", v)
+	}
+	if v := BackwardSendValue(nil); v != nil {
+		t.Fatalf("BackwardSendValue(nil) = %#v, want nil", v)
+	}
+	if v := BackwardSendValue(persistCtx); v == nil {
+		t.Fatal("BackwardSendValue(serverEntryContext) = nil, want non-nil store")
+	}
+	bwCtx := WithBackwardValuesToSend(context.Background())
+	if v := BackwardSendValue(bwCtx); v == nil {
+		t.Fatal("BackwardSendValue(WithBackwardValuesToSend) = nil, want non-nil store")
+	}
+}
+
 func BenchmarkEntryPartition(b *testing.B) {
 	for _, mixed := range []bool{false, true} {
 		entries := testEntries(35, mixed)

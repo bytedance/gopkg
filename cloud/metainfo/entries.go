@@ -42,18 +42,34 @@ func SetMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Contex
 		return ctx
 	}
 	if nd := getNode(ctx); nd != nil && nd.size() > 0 {
-		m := make(map[string]string, len(entries))
+		mapSize := len(entries)
+		persistent := newKVStore(mapSize)
+		transient := newKVStore(mapSize)
+		stale := newKVStore(mapSize)
+		sliceToMap(nd.persistent, persistent)
+		sliceToMap(nd.transient, transient)
+		sliceToMap(nd.stale, stale)
 		for _, e := range entries {
+			if len(e.Key) == 0 || len(e.Value) == 0 {
+				continue
+			}
 			switch e.Category {
 			case CategoryTransient:
-				m[PrefixTransient+e.Key] = e.Value
+				transient[e.Key] = e.Value
 			case CategoryStale:
-				m[PrefixTransientUpstream+e.Key] = e.Value
+				stale[e.Key] = e.Value
 			default:
-				m[PrefixPersistent+e.Key] = e.Value
+				persistent[e.Key] = e.Value
 			}
 		}
-		return SetMetaInfoFromMap(ctx, m)
+		res := ctx
+		if persistent.size()+transient.size()+stale.size() > 0 {
+			res = withNode(ctx, newNodeFromMaps(persistent, transient, stale))
+		}
+		persistent.recycle()
+		transient.recycle()
+		stale.recycle()
+		return res
 	}
 	nd := new(node)
 	if !fillEntryNode(nd, entries) {
@@ -65,7 +81,10 @@ func SetMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Contex
 // SetServerMetaInfoFromEntries publishes the incoming forward metadata and
 // its outgoing backward collector at the same server ReadMeta boundary.
 func SetServerMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Context {
-	if old := getNode(ctx); ctx == nil || len(entries) == 0 || (old != nil && old.size() > 0) {
+	if ctx == nil {
+		return nil
+	}
+	if old := getNode(ctx); len(entries) == 0 || (old != nil && old.size() > 0) {
 		return WithBackwardValuesToSend(SetMetaInfoFromEntries(ctx, entries))
 	}
 	if hasBackwardStore(ctx.Value(bwCtxKeySend)) {
@@ -82,19 +101,31 @@ func SetServerMetaInfoFromEntries(ctx context.Context, entries []Entry) context.
 // preallocated server entry node. It is returned by value from
 // PrepareServerMeta and is only valid for that request.
 type ServerMetaSink struct {
-	p, t, s []kv
+	kvs    []kv
+	np, nt int
+	node   *node
+}
+
+// MarkPersistentDeduped marks the server entry node's persistent slice as
+// already deduplicated so SnapshotForward can skip hashing and key prefixing
+// when no transient entries are present.
+func (w *ServerMetaSink) MarkPersistentDeduped() {
+	if w == nil || w.node == nil || w.np == 0 {
+		return
+	}
+	w.node.markPersistentDeduped()
 }
 
 func (w *ServerMetaSink) SetPersistent(i int, key, val string) {
-	w.p[i] = kv{key: key, val: val}
+	w.kvs[:w.np][i] = kv{key: key, val: val}
 }
 
 func (w *ServerMetaSink) SetTransient(i int, key, val string) {
-	w.t[i] = kv{key: key, val: val}
+	w.kvs[w.np : w.np+w.nt][i] = kv{key: key, val: val}
 }
 
 func (w *ServerMetaSink) SetStale(i int, key, val string) {
-	w.s[i] = kv{key: key, val: val}
+	w.kvs[w.np+w.nt:][i] = kv{key: key, val: val}
 }
 
 // PrepareServerMeta preallocates the server entry node and returns a sink that
@@ -119,60 +150,59 @@ func PrepareServerMeta(ctx context.Context, np, nt, ns int) (context.Context, Se
 	var r *serverEntryContext
 	var kvs []kv
 	switch {
-	case total <= 7:
-		b := new(serverEntryBox7)
+	case total <= 8:
+		b := new(serverEntryBox8)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 15:
-		b := new(serverEntryBox15)
+	case total <= 16:
+		b := new(serverEntryBox16)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 23:
-		b := new(serverEntryBox23)
+	case total <= 24:
+		b := new(serverEntryBox24)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 31:
-		b := new(serverEntryBox31)
+	case total <= 32:
+		b := new(serverEntryBox32)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 39:
-		b := new(serverEntryBox39)
+	case total <= 40:
+		b := new(serverEntryBox40)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 47:
-		b := new(serverEntryBox47)
+	case total <= 48:
+		b := new(serverEntryBox48)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 55:
-		b := new(serverEntryBox55)
+	case total <= 56:
+		b := new(serverEntryBox56)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 63:
-		b := new(serverEntryBox63)
+	case total <= 64:
+		b := new(serverEntryBox64)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 75:
-		b := new(serverEntryBox75)
+	case total <= 76:
+		b := new(serverEntryBox76)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 87:
-		b := new(serverEntryBox87)
+	case total <= 88:
+		b := new(serverEntryBox88)
 		r = &b.ctx
 		kvs = b.kvs[:total]
-	case total <= 99:
-		b := new(serverEntryBox99)
+	case total <= 100:
+		b := new(serverEntryBox100)
 		r = &b.ctx
 		kvs = b.kvs[:total]
 	default:
 		kvs = make([]kv, total)
 		r = new(serverEntryContext)
 	}
-	p := kvs[:np:np]
-	t := kvs[np : np+nt : np+nt]
-	s := kvs[np+nt : total : total]
 	r.Context = ctx
-	r.forward = node{persistent: p, transient: t, stale: s}
-	return r, ServerMetaSink{p: p, t: t, s: s}, true
+	r.forward.persistent = kvs[:np:np]
+	r.forward.transient = kvs[np : np+nt : np+nt]
+	r.forward.stale = kvs[np+nt : total : total]
+	return r, ServerMetaSink{kvs: kvs, np: np, nt: nt, node: &r.forward}, true
 }
 
 type serverEntryContext struct {
@@ -181,52 +211,52 @@ type serverEntryContext struct {
 	backward bwInlineCtxValue
 }
 
-// Inline-backed storage boxes keep PrepareServerMeta requests up to 99 entries
+// Inline-backed storage boxes keep PrepareServerMeta requests up to 100 entries
 // to a single heap allocation while aligning each box with a Go size class.
 type (
-	serverEntryBox7 struct {
+	serverEntryBox8 struct {
 		ctx serverEntryContext
-		kvs [7]kv
+		kvs [8]kv
 	}
-	serverEntryBox15 struct {
+	serverEntryBox16 struct {
 		ctx serverEntryContext
-		kvs [15]kv
+		kvs [16]kv
 	}
-	serverEntryBox23 struct {
+	serverEntryBox24 struct {
 		ctx serverEntryContext
-		kvs [23]kv
+		kvs [24]kv
 	}
-	serverEntryBox31 struct {
+	serverEntryBox32 struct {
 		ctx serverEntryContext
-		kvs [31]kv
+		kvs [32]kv
 	}
-	serverEntryBox39 struct {
+	serverEntryBox40 struct {
 		ctx serverEntryContext
-		kvs [39]kv
+		kvs [40]kv
 	}
-	serverEntryBox47 struct {
+	serverEntryBox48 struct {
 		ctx serverEntryContext
-		kvs [47]kv
+		kvs [48]kv
 	}
-	serverEntryBox55 struct {
+	serverEntryBox56 struct {
 		ctx serverEntryContext
-		kvs [55]kv
+		kvs [56]kv
 	}
-	serverEntryBox63 struct {
+	serverEntryBox64 struct {
 		ctx serverEntryContext
-		kvs [63]kv
+		kvs [64]kv
 	}
-	serverEntryBox75 struct {
+	serverEntryBox76 struct {
 		ctx serverEntryContext
-		kvs [75]kv
+		kvs [76]kv
 	}
-	serverEntryBox87 struct {
+	serverEntryBox88 struct {
 		ctx serverEntryContext
-		kvs [87]kv
+		kvs [88]kv
 	}
-	serverEntryBox99 struct {
+	serverEntryBox100 struct {
 		ctx serverEntryContext
-		kvs [99]kv
+		kvs [100]kv
 	}
 )
 
